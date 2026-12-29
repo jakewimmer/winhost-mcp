@@ -999,15 +999,32 @@ fn shutdown_exit_code(shutdown_is_uncertain: bool) -> i32 {
     }
 }
 
-/// Serve the configured server over stdio until EOF, then return an error if
-/// cleanup of an active operation could not be verified.
+/// Serve the configured server over stdio until EOF, then perform bounded
+/// shutdown cleanup: reject admission, stop active work, and close cached
+/// transport state.
 pub async fn serve(config: Config) -> Result<(), McpError> {
     let transport = Arc::new(crate::backend::psrp::PsrpTransport::new());
+    serve_over(config, transport, rmcp::transport::stdio()).await
+}
+
+/// Serve over an injected backend transport and byte transport — the
+/// production serving path with only the transports injectable. The
+/// production binary passes the PSRP backend and process stdio; the serving
+/// path itself (EOF handling, active-work shutdown, exit classification) is
+/// identical for both, which is what the boundary tests exercise.
+pub async fn serve_over<S, E, A, T: Transport>(
+    config: Config,
+    transport: Arc<T>,
+    byte_transport: S,
+) -> Result<(), McpError>
+where
+    S: rmcp::transport::IntoTransport<RoleServer, E, A>,
+    E: std::error::Error + Send + Sync + 'static,
+{
     let server = WinHostServer::new(config, transport);
     let runner = server.runner.clone();
     let cancellations_registry = server.cancellations.clone();
-    let stdio = rmcp::transport::stdio();
-    let running = server.serve(stdio).await.map_err(|error| {
+    let running = server.serve(byte_transport).await.map_err(|error| {
         McpError::new(
             ErrorCode::INTERNAL_ERROR,
             format!("MCP server failed to start: {error}"),
@@ -1042,6 +1059,18 @@ pub async fn serve(config: Config) -> Result<(), McpError> {
         )),
         _ => unreachable!("shutdown exit mapping returns only runtime or success"),
     }
+}
+
+/// Serve over an injected byte transport — the production serving path with
+/// the transport choice as the only difference. The production binary passes
+/// the PSRP transport; the serving path itself (EOF handling, active-work
+/// shutdown, exit classification) is identical for both, which is what the
+/// boundary tests exercise.
+pub async fn serve_with_transport<T: Transport>(
+    config: Config,
+    transport: Arc<T>,
+) -> Result<(), McpError> {
+    serve_over(config, transport, rmcp::transport::stdio()).await
 }
 
 #[cfg(test)]

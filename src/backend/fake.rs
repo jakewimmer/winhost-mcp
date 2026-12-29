@@ -85,6 +85,9 @@ enum OutcomeScript {
     UnknownTerminalOnStop,
     /// Gate: wait for a stop request, then report a transport error.
     TransportErrorOnStop(Error),
+    /// Gate: block until a stop is requested, then acknowledge it with
+    /// Cancelled without needing a test release (the EOF-shutdown flow).
+    GatedUntilStopThenCancel,
     /// Block until the test releases the gate, then complete with output.
     GatedUntilReleased(Vec<serde_json::Value>),
     /// Return a pre-dispatch-style transport error.
@@ -140,6 +143,12 @@ impl FakeTransport {
 
     pub fn set_outcome_gated(&self, values: Vec<serde_json::Value>) {
         *self.outcome.lock().unwrap() = OutcomeScript::GatedUntilReleased(values);
+    }
+
+    /// Block until a stop is requested, then acknowledge with Cancelled —
+    /// the EOF-shutdown flow without needing a test release.
+    pub fn set_outcome_gated_until_stop_cancel(&self) {
+        *self.outcome.lock().unwrap() = OutcomeScript::GatedUntilStopThenCancel;
     }
 
     pub fn set_outcome_transport_error(&self, error: Error) {
@@ -409,6 +418,29 @@ impl Transport for FakeTransport {
                     },
                     overflow: None,
                 })
+            }
+            OutcomeScript::GatedUntilStopThenCancel => {
+                // Block until a stop is requested, then acknowledge it by
+                // returning Cancelled — no test release is needed, which is
+                // exactly the EOF-shutdown flow.
+                loop {
+                    if *stop_watcher.borrow_and_update() == StopState::StopRequested {
+                        self.stop_requests
+                            .lock()
+                            .unwrap()
+                            .push(request.request_id.clone());
+                        break Ok(InvokeOutcome {
+                            state: ExecutionState::Cancelled,
+                            streams: StreamData::default(),
+                            overflow: None,
+                        });
+                    }
+                    if stop_watcher.changed().await.is_err() {
+                        break Err(Error::UnknownOutcome {
+                            alias: request.target.host.clone(),
+                        });
+                    }
+                }
             }
             OutcomeScript::FailTransport(error) => Err(error),
         };
