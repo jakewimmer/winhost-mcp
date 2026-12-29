@@ -98,6 +98,41 @@ impl<T: Transport> WinHostServer<T> {
 
     // -- shared tool plumbing -------------------------------------------------
 
+    /// Validate and assemble SortBy/Order parameters for a list tool.
+    fn sort_params(
+        &self,
+        tool: &'static str,
+        sort_by: Option<String>,
+        order: Option<String>,
+    ) -> Result<Vec<(String, crate::backend::adapter::ParamValue)>, McpError> {
+        let mut parameters =
+            diag::tool_sort_by(tool, sort_by).map_err(|e| invalid_parameter_with_moves(&e))?;
+        let default_order = diag::tool_sort_keys(tool)
+            .map(|(_, default)| default)
+            .unwrap_or("asc");
+        // Numeric ranking keys default to descending; identity keys ascending.
+        let sort_key = parameters
+            .iter()
+            .find(|(name, _)| name == "SortBy")
+            .and_then(|(_, value)| match value {
+                crate::backend::adapter::ParamValue::Text(text) => Some(text.as_str()),
+                _ => None,
+            })
+            .unwrap_or("")
+            .to_string();
+        let effective_default: &'static str =
+            if sort_key == "record_count" || sort_key.ends_with("_bytes") || sort_key == "cpu" {
+                "desc"
+            } else {
+                default_order
+            };
+        parameters.extend(
+            diag::sort_order(order, effective_default)
+                .map_err(|e| invalid_parameter_with_moves(&e))?,
+        );
+        Ok(parameters)
+    }
+
     /// Run one diagnostic tool end to end.
     async fn diagnostic(
         &self,
@@ -234,6 +269,12 @@ pub struct ListServicesParams {
     /// StopPending, PausePending, ContinuePending).
     #[serde(default)]
     pub status: Option<String>,
+    /// Sort key: `name` (default), `display_name`, or `status`.
+    #[serde(default)]
+    pub sort_by: Option<String>,
+    /// Sort order: `asc` (default) or `desc`.
+    #[serde(default)]
+    pub order: Option<String>,
     /// Maximum items (default 100, max 500).
     #[serde(default)]
     pub limit: Option<u32>,
@@ -247,6 +288,13 @@ pub struct ListProcessesParams {
     pub names: Option<Vec<String>>,
     #[serde(default)]
     pub pids: Option<Vec<u32>>,
+    /// Sort key: `pid` (default), `name`, `cpu`, or `memory`.
+    #[serde(default)]
+    pub sort_by: Option<String>,
+    /// Sort order: `asc` or `desc` (defaults: descending for cpu/memory,
+    /// ascending for pid/name).
+    #[serde(default)]
+    pub order: Option<String>,
     #[serde(default)]
     pub limit: Option<u32>,
 }
@@ -259,6 +307,13 @@ pub struct GetNetworkConnectionsParams {
     pub states: Option<Vec<String>>,
     #[serde(default)]
     pub pids: Option<Vec<u32>>,
+    /// Sort key: `local_address` (default), `local_port`, `state`, or
+    /// `owning_pid`.
+    #[serde(default)]
+    pub sort_by: Option<String>,
+    /// Sort order: `asc` (default) or `desc`.
+    #[serde(default)]
+    pub order: Option<String>,
     #[serde(default)]
     pub limit: Option<u32>,
 }
@@ -277,10 +332,17 @@ pub struct GetPerformanceCountersParams {
     pub interval_seconds: Option<u32>,
 }
 
-/// Parameters for tools with just a target and optional limit.
+/// Parameters for tools with a target, optional limit, and optional
+/// server-side ranking over the tool's projected fields.
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 pub struct TargetListParams {
     pub target: String,
+    /// Sort key (tool-specific: see the tool description).
+    #[serde(default)]
+    pub sort_by: Option<String>,
+    /// Sort order: `asc` (default) or `desc`.
+    #[serde(default)]
+    pub order: Option<String>,
     /// Maximum items (default 100, max 500).
     #[serde(default)]
     pub limit: Option<u32>,
@@ -411,14 +473,16 @@ impl<T: Transport> WinHostServer<T> {
     ) -> Result<CallToolResult, McpError> {
         let limit = diag::list_limit("limit", params.limit)
             .map_err(|e| invalid_parameter_with_moves(&e))?;
+        let mut parameters = self.sort_params("list_event_logs", params.sort_by, params.order)?;
+        parameters.push((
+            "Limit".to_string(),
+            crate::backend::adapter::ParamValue::Integer(i64::from(limit)),
+        ));
         self.diagnostic(
             "list_event_logs",
             &params.target,
             diag::LIST_EVENT_LOGS.to_string(),
-            vec![(
-                "Limit".to_string(),
-                crate::backend::adapter::ParamValue::Integer(i64::from(limit)),
-            )],
+            parameters,
             context.ct.clone(),
         )
         .await
@@ -562,6 +626,7 @@ impl<T: Transport> WinHostServer<T> {
         parameters.extend(
             diag::service_status(params.status).map_err(|e| invalid_parameter_with_moves(&e))?,
         );
+        parameters.extend(self.sort_params("list_services", params.sort_by, params.order)?);
         parameters.push((
             "Limit".to_string(),
             crate::backend::adapter::ParamValue::Integer(i64::from(limit)),
@@ -577,7 +642,7 @@ impl<T: Transport> WinHostServer<T> {
     }
 
     #[tool(
-        description = "List processes with PID, name, CPU duration in seconds, and working set in bytes; optional name and PID filters. Command lines and environment are not included.",
+        description = "List processes with PID, name, CPU duration in seconds, and working set in bytes; optional name and PID filters plus server-side ranking (sort_by: pid, name, cpu, memory; order: asc/desc — cpu and memory default to descending, identity keys to ascending). Top-N queries like 'top 5 by CPU' are a single call: sort_by=cpu with limit=5. Command lines and environment are not included.",
         annotations(
             read_only_hint = true,
             destructive_hint = false,
@@ -596,6 +661,27 @@ impl<T: Transport> WinHostServer<T> {
             .map_err(|e| invalid_parameter_with_moves(&e))?;
         parameters
             .extend(diag::pids_param(params.pids).map_err(|e| invalid_parameter_with_moves(&e))?);
+        parameters.extend(
+            diag::process_sort_by(params.sort_by).map_err(|e| invalid_parameter_with_moves(&e))?,
+        );
+        let sort_key = parameters
+            .iter()
+            .find(|(name, _)| name == "SortBy")
+            .and_then(|(_, value)| match value {
+                crate::backend::adapter::ParamValue::Text(text) => Some(text.as_str()),
+                _ => None,
+            })
+            .unwrap_or("pid")
+            .to_string();
+        let effective_default: &'static str = if sort_key == "cpu" || sort_key == "memory" {
+            "desc"
+        } else {
+            "asc"
+        };
+        parameters.extend(
+            diag::sort_order(params.order, effective_default)
+                .map_err(|e| invalid_parameter_with_moves(&e))?,
+        );
         parameters.push((
             "Limit".to_string(),
             crate::backend::adapter::ParamValue::Integer(i64::from(limit)),
@@ -626,14 +712,16 @@ impl<T: Transport> WinHostServer<T> {
     ) -> Result<CallToolResult, McpError> {
         let limit = diag::list_limit("limit", params.limit)
             .map_err(|e| invalid_parameter_with_moves(&e))?;
+        let mut parameters = self.sort_params("get_disk_usage", params.sort_by, params.order)?;
+        parameters.push((
+            "Limit".to_string(),
+            crate::backend::adapter::ParamValue::Integer(i64::from(limit)),
+        ));
         self.diagnostic(
             "get_disk_usage",
             &params.target,
             diag::GET_DISK_USAGE.to_string(),
-            vec![(
-                "Limit".to_string(),
-                crate::backend::adapter::ParamValue::Integer(i64::from(limit)),
-            )],
+            parameters,
             context.ct.clone(),
         )
         .await
@@ -655,14 +743,17 @@ impl<T: Transport> WinHostServer<T> {
     ) -> Result<CallToolResult, McpError> {
         let limit = diag::list_limit("limit", params.limit)
             .map_err(|e| invalid_parameter_with_moves(&e))?;
+        let mut parameters =
+            self.sort_params("get_network_adapters", params.sort_by, params.order)?;
+        parameters.push((
+            "Limit".to_string(),
+            crate::backend::adapter::ParamValue::Integer(i64::from(limit)),
+        ));
         self.diagnostic(
             "get_network_adapters",
             &params.target,
             diag::GET_NETWORK_ADAPTERS.to_string(),
-            vec![(
-                "Limit".to_string(),
-                crate::backend::adapter::ParamValue::Integer(i64::from(limit)),
-            )],
+            parameters,
             context.ct.clone(),
         )
         .await
@@ -688,6 +779,11 @@ impl<T: Transport> WinHostServer<T> {
             diag::tcp_states(params.states).map_err(|e| invalid_parameter_with_moves(&e))?;
         parameters
             .extend(diag::pids_param(params.pids).map_err(|e| invalid_parameter_with_moves(&e))?);
+        parameters.extend(self.sort_params(
+            "get_network_connections",
+            params.sort_by,
+            params.order,
+        )?);
         parameters.push((
             "Limit".to_string(),
             crate::backend::adapter::ParamValue::Integer(i64::from(limit)),
@@ -718,14 +814,17 @@ impl<T: Transport> WinHostServer<T> {
     ) -> Result<CallToolResult, McpError> {
         let limit = diag::list_limit("limit", params.limit)
             .map_err(|e| invalid_parameter_with_moves(&e))?;
+        let mut parameters =
+            self.sort_params("get_installed_updates", params.sort_by, params.order)?;
+        parameters.push((
+            "Limit".to_string(),
+            crate::backend::adapter::ParamValue::Integer(i64::from(limit)),
+        ));
         self.diagnostic(
             "get_installed_updates",
             &params.target,
             diag::GET_INSTALLED_UPDATES.to_string(),
-            vec![(
-                "Limit".to_string(),
-                crate::backend::adapter::ParamValue::Integer(i64::from(limit)),
-            )],
+            parameters,
             context.ct.clone(),
         )
         .await
@@ -747,14 +846,17 @@ impl<T: Transport> WinHostServer<T> {
     ) -> Result<CallToolResult, McpError> {
         let limit = diag::list_limit("limit", params.limit)
             .map_err(|e| invalid_parameter_with_moves(&e))?;
+        let mut parameters =
+            self.sort_params("get_scheduled_tasks", params.sort_by, params.order)?;
+        parameters.push((
+            "Limit".to_string(),
+            crate::backend::adapter::ParamValue::Integer(i64::from(limit)),
+        ));
         self.diagnostic(
             "get_scheduled_tasks",
             &params.target,
             diag::GET_SCHEDULED_TASKS.to_string(),
-            vec![(
-                "Limit".to_string(),
-                crate::backend::adapter::ParamValue::Integer(i64::from(limit)),
-            )],
+            parameters,
             context.ct.clone(),
         )
         .await
@@ -776,14 +878,16 @@ impl<T: Transport> WinHostServer<T> {
     ) -> Result<CallToolResult, McpError> {
         let limit = diag::list_limit("limit", params.limit)
             .map_err(|e| invalid_parameter_with_moves(&e))?;
+        let mut parameters = self.sort_params("get_driver_info", params.sort_by, params.order)?;
+        parameters.push((
+            "Limit".to_string(),
+            crate::backend::adapter::ParamValue::Integer(i64::from(limit)),
+        ));
         self.diagnostic(
             "get_driver_info",
             &params.target,
             diag::GET_DRIVER_INFO.to_string(),
-            vec![(
-                "Limit".to_string(),
-                crate::backend::adapter::ParamValue::Integer(i64::from(limit)),
-            )],
+            parameters,
             context.ct.clone(),
         )
         .await
@@ -805,14 +909,17 @@ impl<T: Transport> WinHostServer<T> {
     ) -> Result<CallToolResult, McpError> {
         let limit = diag::list_limit("limit", params.limit)
             .map_err(|e| invalid_parameter_with_moves(&e))?;
+        let mut parameters =
+            self.sort_params("get_firewall_rules", params.sort_by, params.order)?;
+        parameters.push((
+            "Limit".to_string(),
+            crate::backend::adapter::ParamValue::Integer(i64::from(limit)),
+        ));
         self.diagnostic(
             "get_firewall_rules",
             &params.target,
             diag::GET_FIREWALL_RULES.to_string(),
-            vec![(
-                "Limit".to_string(),
-                crate::backend::adapter::ParamValue::Integer(i64::from(limit)),
-            )],
+            parameters,
             context.ct.clone(),
         )
         .await
@@ -881,7 +988,7 @@ impl<T: Transport> WinHostServer<T> {
     }
 
     #[tool(
-        description = "Run a PowerShell script noninteractively on the target. Only available when the server was started with the allow-execution opt-in; otherwise the tool is absent and calls are denied. Each call runs in a fresh runspace that is discarded afterwards: nothing persists between calls. All seven output streams are returned with the terminal execution state. The script can change the host, contact other hosts, expose secrets, and spawn surviving child processes; there is no replay or rollback.",
+        description = "Run a PowerShell script noninteractively on the target. Only available when the server was started with the allow-execution opt-in; otherwise the tool is absent and calls are denied. Each call runs in a fresh runspace that is discarded afterwards: nothing persists between calls. All seven output streams are returned with the terminal execution state. The script can change the host, contact other hosts, expose secrets, and spawn surviving child processes; there is no replay or rollback. Check the target's PowerShell version (get_system_info) before writing scripts: many fleet hosts run Windows PowerShell 5.1, where PS7-only syntax (ternary expressions, the && and || pipeline-chain operators, null-coalescing, and PS7-only cmdlet parameters) fails with parse errors.",
         annotations(
             read_only_hint = false,
             destructive_hint = true,
