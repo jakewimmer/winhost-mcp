@@ -221,6 +221,43 @@ impl PsrpTransport {
         }
     }
 
+    /// Map a terminal-event-loop error to a truthful outcome when the error
+    /// itself describes the pipeline's end. Returns `None` for errors that
+    /// leave the outcome genuinely unknown (transport loss, decode failures).
+    ///
+    /// `PipelineFailed` carries the library's failure summary (state data
+    /// plus the first error-stream descriptions): the remote parse or
+    /// runtime failure is a known `Failed` outcome, and the summary becomes
+    /// a terminating error record so callers can see why. `Stopped` and
+    /// `Cancelled` are known cancelled outcomes.
+    fn terminal_outcome_from_error(
+        error: &psrp_rs::PsrpError,
+        mut streams: StreamData,
+    ) -> Option<InvokeOutcome> {
+        use psrp_rs::PsrpError;
+        match error {
+            PsrpError::PipelineFailed(summary) => {
+                streams.error.push(ErrorRecord {
+                    message: summary.clone(),
+                    fq_error_id: None,
+                    category: None,
+                    terminating: true,
+                });
+                Some(InvokeOutcome {
+                    state: ExecutionState::Failed,
+                    streams,
+                    overflow: None,
+                })
+            }
+            PsrpError::Stopped | PsrpError::Cancelled => Some(InvokeOutcome {
+                state: ExecutionState::Cancelled,
+                streams,
+                overflow: None,
+            }),
+            _ => None,
+        }
+    }
+
     /// Convert a decoded PSRP value into JSON with app-level budgets:
     /// string size, nesting depth, and approximate retained size.
     fn to_json(value: &PsValue, depth: usize) -> Result<(JsonValue, usize), OverflowKind> {
@@ -444,7 +481,17 @@ impl PsrpTransport {
                         }
                         Ok(None) => break,
                         Err(error) => {
-                            return Err(Self::map_psrp_error(&error, &alias, true));
+                            // Pipeline failures and server-initiated stops are
+                            // truthful terminal outcomes, not unknown ones:
+                            // the error records absorbed into `streams` plus
+                            // the library's failure summary describe exactly
+                            // what happened (e.g. a script parse error).
+                            match Self::terminal_outcome_from_error(&error, streams) {
+                                Some(outcome) => return Ok(outcome),
+                                None => {
+                                    return Err(Self::map_psrp_error(&error, &alias, true));
+                                }
+                            }
                         }
                     }
                 }
@@ -670,5 +717,59 @@ mod tests {
             pool_close_classification(PoolCloseStatus::TimedOut),
             Some("pool close timed out; cached client discarded")
         );
+    }
+
+    #[test]
+    fn pipeline_failure_maps_to_failed_outcome_with_error_record() {
+        // A remote parse/runtime failure (PipelineFailed) is a known Failed
+        // outcome: the failure summary becomes a terminating error record so
+        // callers can see why. Regression for the live-found defect where a
+        // script parse error surfaced as outcome_unknown with no diagnostics.
+        let error = psrp_rs::PsrpError::PipelineFailed(
+            "The term 'X' is not recognized as the name of a cmdlet".into(),
+        );
+        let outcome = PsrpTransport::terminal_outcome_from_error(
+            &error,
+            crate::backend::adapter::StreamData::default(),
+        )
+        .expect("PipelineFailed maps to a terminal outcome");
+        assert_eq!(outcome.state, ExecutionState::Failed);
+        assert_eq!(outcome.streams.error.len(), 1);
+        assert!(outcome.streams.error[0].terminating);
+        assert!(
+            outcome.streams.error[0]
+                .message
+                .contains("not recognized as the name of a cmdlet")
+        );
+    }
+
+    #[test]
+    fn server_stopped_and_cancelled_map_to_cancelled_outcome() {
+        for error in [psrp_rs::PsrpError::Stopped, psrp_rs::PsrpError::Cancelled] {
+            let outcome = PsrpTransport::terminal_outcome_from_error(
+                &error,
+                crate::backend::adapter::StreamData::default(),
+            )
+            .expect("stop/cancel map to terminal outcomes");
+            assert_eq!(outcome.state, ExecutionState::Cancelled);
+        }
+    }
+
+    #[test]
+    fn transport_and_decode_errors_stay_unknown() {
+        for error in [
+            psrp_rs::PsrpError::Protocol("decode failure".into()),
+            psrp_rs::PsrpError::Clixml("malformed".into()),
+            psrp_rs::PsrpError::Winrm(WinrmError::Connection("broken".into())),
+        ] {
+            assert!(
+                PsrpTransport::terminal_outcome_from_error(
+                    &error,
+                    crate::backend::adapter::StreamData::default()
+                )
+                .is_none(),
+                "genuinely unknown outcomes must not be fabricated"
+            );
+        }
     }
 }
