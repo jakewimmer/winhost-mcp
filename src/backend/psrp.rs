@@ -26,6 +26,7 @@ use std::time::{Duration, Instant};
 
 use psrp_rs::clixml::PsValue;
 use psrp_rs::pipeline::{Command, Pipeline, PipelineEvent, PipelineHandle, PipelineState};
+use psrp_rs::records::{FromPsObject, ProgressRecord};
 use psrp_rs::runspace::pool::{ReceiveLimits, RunspacePool, RunspacePoolBuilder};
 use psrp_rs::transport::WinrmPsrpTransport;
 use serde_json::Value as JsonValue;
@@ -577,8 +578,16 @@ impl PsrpTransport {
                 });
             }
             PipelineEvent::Information(ref value) | PipelineEvent::Progress(ref value) => {
-                let text = value.as_str().unwrap_or_default().to_string();
                 let is_progress = matches!(event, PipelineEvent::Progress(_));
+                // Progress records are structured objects, so they are
+                // decoded and filtered before retention: suppressed records
+                // must not be charged to the stream budget. A suppressed
+                // record returns None (continue the event loop).
+                let text = if is_progress {
+                    Self::progress_text(value)?
+                } else {
+                    value.as_str().unwrap_or_default().to_string()
+                };
                 Self::retain_text(&text, overflow, |bounded| {
                     if budget.charge(bounded.len()).is_some() {
                         return false;
@@ -615,6 +624,64 @@ impl PsrpTransport {
                 }
             }
             Err(kind) => *overflow = Some(kind),
+        }
+    }
+
+    /// Fixed activity text PowerShell emits while preloading modules for
+    /// first use. With a blank status this record is engine housekeeping
+    /// noise, not user payload.
+    const MODULE_PRELOAD_ACTIVITY: &str = "Preparing modules for first use.";
+
+    /// Resolve the reportable text for one progress record, or `None` when
+    /// the record carries no user-meaningful content and must not be
+    /// reported (it is also not charged to the stream budget).
+    ///
+    /// Progress records arrive as structured objects (activity, status
+    /// description, current operation, percent complete), so a plain string
+    /// extraction flattens every record to empty text. Decoding keeps real
+    /// progress visible while suppressing the module-preload housekeeping
+    /// record PowerShell emits for first-use pipelines and fully contentless
+    /// records. Content decides, never activity identity alone.
+    fn progress_text(value: &PsValue) -> Option<String> {
+        if let Some(record) = ProgressRecord::from_ps_object(value) {
+            let activity = record.activity.as_deref().unwrap_or_default().trim();
+            let status = record
+                .status_description
+                .as_deref()
+                .unwrap_or_default()
+                .trim();
+            let operation = record
+                .current_operation
+                .as_deref()
+                .unwrap_or_default()
+                .trim();
+            if operation.is_empty()
+                && status.is_empty()
+                && (activity.is_empty() || activity == Self::MODULE_PRELOAD_ACTIVITY)
+            {
+                return None;
+            }
+            let text = [activity, status, operation]
+                .into_iter()
+                .filter(|part| !part.is_empty())
+                .collect::<Vec<_>>()
+                .join(": ");
+            let text = match record.percent_complete {
+                Some(percent) if (0..=100).contains(&percent) => {
+                    format!("{text} ({percent}%)")
+                }
+                _ => text,
+            };
+            if text.is_empty() {
+                return None;
+            }
+            return Some(text);
+        }
+        // Non-object progress (a plain string value): report non-whitespace
+        // text only.
+        match value.as_str() {
+            Some(text) if !text.trim().is_empty() => Some(text.to_string()),
+            _ => None,
         }
     }
 
@@ -771,5 +838,101 @@ mod tests {
                 "genuinely unknown outcomes must not be fabricated"
             );
         }
+    }
+
+    // -- progress record handling ------------------------------------------------
+
+    use crate::backend::adapter::{OverflowKind, StreamData};
+    use psrp_rs::clixml::PsObject;
+
+    /// Absorb one event and return the resulting streams for assertions.
+    fn absorb(event: PipelineEvent) -> (StreamData, Budget, Option<OverflowKind>) {
+        let mut streams = StreamData::default();
+        let mut budget = Budget::default();
+        let mut overflow = None;
+        PsrpTransport::absorb_event(event, &mut streams, &mut budget, &mut overflow);
+        (streams, budget, overflow)
+    }
+
+    /// The exact module-preload record observed on the wire from PowerShell
+    /// 5.1: fixed engine activity, blank status, no operation.
+    fn module_preload_event(status: &str) -> PipelineEvent {
+        let object = PsObject::new()
+            .with(
+                "Activity",
+                PsValue::String("Preparing modules for first use.".into()),
+            )
+            .with("ActivityId", PsValue::I32(0))
+            .with("StatusDescription", PsValue::String(status.into()))
+            .with("CurrentOperation", PsValue::Null)
+            .with("ParentActivityId", PsValue::I32(-1))
+            .with("PercentComplete", PsValue::I32(-1));
+        PipelineEvent::Progress(PsValue::Object(object))
+    }
+
+    #[test]
+    fn meaningful_progress_is_rendered_not_flattened_to_empty() {
+        // Progress records are structured objects; a plain string extraction
+        // flattens them to empty text. Decoded parts must be rendered.
+        let object = PsObject::new()
+            .with("Activity", PsValue::String("Loading wizard.".into()))
+            .with("StatusDescription", PsValue::String("Step 1".into()))
+            .with("PercentComplete", PsValue::I32(42));
+        let (streams, _budget, overflow) = absorb(PipelineEvent::Progress(PsValue::Object(object)));
+        assert!(overflow.is_none());
+        assert_eq!(streams.progress.len(), 1);
+        let text = &streams.progress[0].text;
+        assert!(text.contains("Loading wizard."), "got: {text}");
+        assert!(text.contains("Step 1"), "got: {text}");
+        assert!(text.contains("42%"), "got: {text}");
+    }
+
+    #[test]
+    fn contentless_progress_records_are_suppressed_without_budget_cost() {
+        // Whitespace-only fields and no decodable text: the record is pure
+        // noise and must not consume the retained-record budget.
+        let object = PsObject::new()
+            .with("Activity", PsValue::String(String::new()))
+            .with("StatusDescription", PsValue::String(" ".into()))
+            .with("PercentComplete", PsValue::I32(-1));
+        let (streams, budget, overflow) = absorb(PipelineEvent::Progress(PsValue::Object(object)));
+        assert!(streams.progress.is_empty());
+        assert!(overflow.is_none());
+        assert_eq!(budget.records, 0, "suppressed records must not be charged");
+    }
+
+    #[test]
+    fn engine_module_preload_progress_is_suppressed() {
+        // Regression for the live-found noise: PowerShell emits this fixed
+        // housekeeping record (blank status) for every first-use pipeline.
+        let (streams, _budget, overflow) = absorb(module_preload_event(" "));
+        assert!(streams.progress.is_empty());
+        assert!(overflow.is_none());
+    }
+
+    #[test]
+    fn module_preload_activity_with_real_status_is_kept() {
+        // The suppression is content-based, not activity-blacklisting: the
+        // same activity carrying real status text is reported.
+        let (streams, _budget, overflow) = absorb(module_preload_event("Loading module X"));
+        assert!(overflow.is_none());
+        assert_eq!(streams.progress.len(), 1);
+        assert!(
+            streams.progress[0].text.contains("Loading module X"),
+            "got: {}",
+            streams.progress[0].text
+        );
+    }
+
+    #[test]
+    fn string_valued_progress_keeps_nonempty_text_only() {
+        let (kept, _budget, _) = absorb(PipelineEvent::Progress(PsValue::String(
+            "custom progress".into(),
+        )));
+        assert_eq!(kept.progress.len(), 1);
+        assert_eq!(kept.progress[0].text, "custom progress");
+
+        let (dropped, _budget, _) = absorb(PipelineEvent::Progress(PsValue::String("  ".into())));
+        assert!(dropped.progress.is_empty());
     }
 }

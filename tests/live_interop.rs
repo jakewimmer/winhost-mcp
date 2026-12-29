@@ -521,3 +521,45 @@ async fn live_execution_cross_call_isolation() {
     );
     println!("cross-call isolation OK for marker {marker}");
 }
+
+#[tokio::test]
+#[ignore = "live: requires WINHOST_LIVE_TARGET, Kerberos ticket, and lab host reachability"]
+async fn live_execution_progress_noise_suppressed() {
+    // Every pipeline used to surface progress records rendered as empty
+    // text: PowerShell's fixed module-preload housekeeping record decoded to
+    // nothing under the old string-only extraction. Suppression is
+    // content-based, so no empty-text or module-preload record may appear,
+    // while progress with real content would still be reported. Two calls
+    // because each execution uses a fresh runspace that preloads modules.
+    let runner = runner();
+    for _ in 0..2 {
+        let verdict = run_script(
+            &runner,
+            "'progress-noise-probe'".to_string(),
+            vec![],
+            PipelineKind::Execution,
+            CONNECT_TIMEOUT,
+        )
+        .await;
+        let outcome = match verdict {
+            winhost_mcp::backend::runtime::RunVerdict::Terminal(outcome) => outcome,
+            other => panic!("probe execution failed: {}", summarize(&other)),
+        };
+        assert_eq!(outcome.state, ExecutionState::Completed);
+        for record in &outcome.streams.progress {
+            assert!(
+                !record.text.trim().is_empty(),
+                "empty-text progress record must be suppressed, got: {:?}",
+                record.text
+            );
+            assert!(
+                record.text != "Preparing modules for first use.",
+                "module-preload housekeeping record must be suppressed"
+            );
+        }
+        println!(
+            "probe completed with {} progress records",
+            outcome.streams.progress.len()
+        );
+    }
+}

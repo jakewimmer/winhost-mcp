@@ -117,6 +117,10 @@ pub struct StreamData {
     pub verbose: Vec<String>,
     pub debug: Vec<String>,
     pub information: Vec<Record>,
+    /// Progress records that carry user-meaningful content, rendered from
+    /// the decoded record. Engine housekeeping (module preload with a blank
+    /// status) and fully contentless records are suppressed and not charged
+    /// to the stream budget.
     pub progress: Vec<Record>,
 }
 
