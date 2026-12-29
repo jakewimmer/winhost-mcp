@@ -30,13 +30,20 @@ type ClientWriteHalf = tokio::io::WriteHalf<tokio::io::DuplexStream>;
 type ClientReadHalf = tokio::io::ReadHalf<tokio::io::DuplexStream>;
 
 async fn start_serving(fake: Arc<FakeTransport>) -> Boundary<ClientWriteHalf, ClientReadHalf> {
+    start_serving_with_config(config_allowing_unlisted(), fake).await
+}
+
+async fn start_serving_with_config(
+    config: Config,
+    fake: Arc<FakeTransport>,
+) -> Boundary<ClientWriteHalf, ClientReadHalf> {
     let (client, server) = tokio::io::duplex(64 * 1024);
     let (server_read, server_write) = tokio::io::split(server);
     let (client_read, client_write) = tokio::io::split(client);
     let byte_transport =
         rmcp::transport::async_rw::AsyncRwTransport::new_server(server_read, server_write);
     let serve = tokio::spawn(winhost_mcp::server::serve_over(
-        config_allowing_unlisted(),
+        config,
         fake,
         byte_transport,
     ));
@@ -213,4 +220,51 @@ async fn boundary_idle_eof_is_verified_clean_exit() {
         .await
         .expect("serve completes promptly");
     assert!(result.is_ok(), "idle EOF is verified clean: {result:?}");
+}
+
+#[tokio::test]
+async fn boundary_validation_rejection_dispatches_zero_operations() {
+    let fake = Arc::new(FakeTransport::new());
+    // Default config: unlisted targets disabled, so any unknown target is
+    // rejected at validation time.
+    let config = Config::from_file_body("test.toml", "").unwrap();
+    let mut boundary = start_serving_with_config(config, fake.clone()).await;
+    boundary.initialize().await;
+
+    boundary
+        .send(json!({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {"name": "get_system_info",
+                       "arguments": {"target": "ghost.example.com"}}
+        }))
+        .await;
+    let response = boundary.read_frame(1).await;
+    // Validation rejection for an available tool: isError tool result with
+    // the standard envelope, not a JSON-RPC protocol error.
+    assert_eq!(response["result"]["isError"], json!(true), "{response}");
+    let envelope = &response["result"]["structuredContent"];
+    assert_eq!(
+        envelope["error"]["code"],
+        json!("invalid_input"),
+        "{response}"
+    );
+    assert_eq!(
+        envelope["execution_state"],
+        json!("not_started"),
+        "{response}"
+    );
+    assert_eq!(
+        fake.operation_count(),
+        0,
+        "a rejected call must not reach the transport"
+    );
+
+    boundary.eof().await;
+    let result = tokio::time::timeout(Duration::from_secs(10), boundary.serve_result())
+        .await
+        .expect("serve completes promptly");
+    assert!(
+        result.is_ok(),
+        "idle EOF after rejection is clean: {result:?}"
+    );
 }

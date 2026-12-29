@@ -116,8 +116,11 @@ fn minimal_response_overflow_envelope() -> Value {
     })
 }
 
-/// Map a pre-dispatch rejection to a standard MCP invalid-parameter error,
-/// with safe next moves attached as structured error data.
+/// Map the startup-disabled execution-gate denial to a standard MCP
+/// invalid-parameter error, with safe next moves attached as structured
+/// error data. The gated tool is absent from the catalogue, so calling it
+/// follows the unknown-tool precedent and stays a protocol error rather
+/// than a tool execution error.
 pub fn invalid_parameter_with_moves(error: &Error) -> McpError {
     let next_moves: Vec<Value> = Envelope::next_moves_for_error(error)
         .iter()
@@ -128,6 +131,24 @@ pub fn invalid_parameter_with_moves(error: &Error) -> McpError {
         error.to_string(),
         Some(json!({ "next_moves": next_moves })),
     )
+}
+
+/// Build the isError tool result for a rejected but well-formed call to an
+/// available tool: per the MCP specification, input validation and
+/// target-policy failures are tool execution errors, not JSON-RPC protocol
+/// errors. The envelope carries the caller's target string verbatim; the
+/// response budget enforced by [`envelope_result`] bounds hostile values.
+pub fn validation_error_result(tool: &str, target: &str, error: &Error) -> CallToolResult {
+    let envelope = Envelope::failure(
+        target.to_string(),
+        tool.to_string(),
+        ExecutionState::NotStarted,
+        std::time::Duration::ZERO,
+        error,
+        Envelope::next_moves_for_error(error),
+    )
+    .into_json();
+    envelope_result(envelope)
 }
 
 /// Serialize retained streams for envelope error data.
@@ -337,8 +358,10 @@ pub async fn run_diagnostic<T: Transport>(
 ) -> Result<CallToolResult, McpError> {
     let target = match config.resolve_target(target_name) {
         Ok(target) => target,
-        Err(error) if error.is_pre_dispatch() => {
-            return Err(invalid_parameter_with_moves(&error));
+        // Input validation and target-policy rejections for a well-formed
+        // call to an available tool are tool execution errors.
+        Err(error @ (Error::TargetNotAllowed { .. } | Error::InvalidParameter { .. })) => {
+            return Ok(validation_error_result(tool, target_name, &error));
         }
         Err(error) => {
             let envelope = failure_envelope(
@@ -591,5 +614,39 @@ mod tests {
         assert_ne!(wire.get("isError"), Some(&json!(true)));
         assert_eq!(wire["structuredContent"], envelope);
         assert_eq!(wire["content"][0]["text"], envelope.to_string());
+    }
+
+    #[test]
+    fn validation_error_result_carries_not_started_invalid_input_envelope() {
+        let error = Error::TargetNotAllowed {
+            alias: "ghost.example.com".to_string(),
+        };
+        let result = validation_error_result("get_system_info", "ghost.example.com", &error);
+        let wire: Value = serde_json::to_value(&result).unwrap();
+        assert_eq!(wire["isError"], json!(true));
+        let envelope = wire["structuredContent"].clone();
+        assert_eq!(envelope["target"], "ghost.example.com");
+        assert_eq!(envelope["execution_state"], "not_started");
+        assert_eq!(envelope["error"]["code"], "invalid_input");
+        assert!(!envelope["next_moves"].as_array().unwrap().is_empty());
+        // The text block mirrors the structured content exactly.
+        let text: Value = serde_json::from_str(emitted_text(&result)).unwrap();
+        assert_eq!(text, envelope);
+    }
+
+    #[test]
+    fn validation_error_result_bounds_hostile_target_values() {
+        let hostile = "t".repeat(600_000);
+        let error = Error::TargetNotAllowed {
+            alias: hostile.clone(),
+        };
+        let result = validation_error_result("get_system_info", &hostile, &error);
+        let wire: Value = serde_json::to_value(&result).unwrap();
+        assert_eq!(wire["isError"], json!(true));
+        assert!(
+            wire_size(&result) + crate::limits::RESPONSE_FRAME_OVERHEAD_BYTES
+                <= crate::limits::MAX_RESPONSE_BYTES,
+            "hostile target must not exceed the response budget"
+        );
     }
 }

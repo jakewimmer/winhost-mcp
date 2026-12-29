@@ -347,9 +347,16 @@ async fn stdio_execution_enabled_by_env_still_denied_for_unknown_target() {
         }))
         .await;
     let response = server.read_frame(2).await;
+    // Unknown target on an available tool: isError tool result carrying the
+    // standard envelope, not a JSON-RPC protocol error.
     assert_eq!(
-        response["error"]["code"],
-        json!(-32602),
+        response["result"]["isError"],
+        json!(true),
+        "unlisted target denied: {response}"
+    );
+    assert_eq!(
+        response["result"]["structuredContent"]["error"]["code"],
+        json!("invalid_input"),
         "unlisted target denied: {response}"
     );
     let exit = server.drain_and_exit().await;
@@ -371,16 +378,33 @@ async fn stdio_target_denial_matrix_over_wire() {
             }))
             .await;
         let response = server.read_frame(id).await;
+        // Validation rejection for an available tool: isError tool result
+        // with the standard envelope, not a JSON-RPC protocol error.
         assert_eq!(
-            response["error"]["code"],
-            json!(-32602),
+            response["result"]["isError"],
+            json!(true),
             "{target}: {response}"
         );
-        assert!(
-            response["error"]["data"]["next_moves"].is_array(),
-            "{response}"
+        let envelope = &response["result"]["structuredContent"];
+        assert_eq!(
+            envelope["error"]["code"],
+            json!("invalid_input"),
+            "{target}: {response}"
         );
+        assert_eq!(
+            envelope["execution_state"],
+            json!("not_started"),
+            "{target}: {response}"
+        );
+        assert!(envelope["next_moves"].is_array(), "{response}");
     }
+    // A validation rejection does not poison the session: the next request
+    // is served normally.
+    server
+        .send(json!({"jsonrpc": "2.0", "id": 4, "method": "tools/list"}))
+        .await;
+    let response = server.read_frame(4).await;
+    assert!(response["result"]["tools"].is_array(), "{response}");
     let exit = server.drain_and_exit().await;
     assert_eq!(exit, 0);
 }
@@ -388,7 +412,7 @@ async fn stdio_target_denial_matrix_over_wire() {
 #[tokio::test]
 async fn stdio_unicode_parameters_roundtrip_in_errors() {
     let mut server = initialized_server(&[]).await;
-    // Unicode target name is echoed back verbatim in the denial message.
+    // Unicode target name is echoed back verbatim in the rejection envelope.
     let unicode_target = "höst-企业.example.com";
     server
         .send(json!({
@@ -397,7 +421,14 @@ async fn stdio_unicode_parameters_roundtrip_in_errors() {
         }))
         .await;
     let response = server.read_frame(1).await;
-    let message = response["error"]["message"].as_str().unwrap();
+    assert_eq!(response["result"]["isError"], json!(true), "{response}");
+    let envelope = &response["result"]["structuredContent"];
+    assert_eq!(
+        envelope["target"].as_str().unwrap(),
+        unicode_target,
+        "unicode preserved: {response}"
+    );
+    let message = envelope["error"]["message"].as_str().unwrap();
     assert!(
         message.contains(unicode_target),
         "unicode preserved: {message}"
@@ -407,7 +438,7 @@ async fn stdio_unicode_parameters_roundtrip_in_errors() {
 }
 
 #[tokio::test]
-async fn stdio_oversized_unknown_target_returns_protocol_error_without_panic() {
+async fn stdio_oversized_unknown_target_returns_error_result_without_panic() {
     let mut server = initialized_server(&[]).await;
     let target = "t".repeat(600_000);
     server
@@ -417,11 +448,16 @@ async fn stdio_oversized_unknown_target_returns_protocol_error_without_panic() {
         }))
         .await;
 
+    // The oversized target is rejected as an isError tool result, bounded
+    // by the response budget inside envelope_result; no protocol error and
+    // no panic.
     let response = server.read_frame(71).await;
-    assert_eq!(response["error"]["code"], json!(-32602), "{response}");
+    assert_eq!(response["result"]["isError"], json!(true), "{response}");
     assert!(
-        response["error"]["data"]["next_moves"].is_array(),
-        "{response}"
+        response["result"]["structuredContent"]["error"]["code"]
+            .as_str()
+            .is_some_and(|code| code == "invalid_input" || code == "output_limit_exceeded"),
+        "budget-bounded rejection envelope: {response}"
     );
     server.close_stdin();
     let mut trailing = String::new();
@@ -489,10 +525,12 @@ async fn stdio_large_argument_payload_accepted() {
         }))
         .await;
     let response = server.read_frame(1).await;
-    // Pre-dispatch denial is a JSON-RPC invalid-params error; the input value
-    // is still reflected in its diagnostic message.
-    let message = response["error"]["message"].as_str().unwrap_or_default();
-    assert_eq!(response["error"]["code"], json!(-32602));
+    // The 64 KiB unknown target is rejected as an isError tool result; the
+    // input value is still reflected in the envelope's diagnostic message.
+    assert_eq!(response["result"]["isError"], json!(true));
+    let message = response["result"]["structuredContent"]["error"]["message"]
+        .as_str()
+        .unwrap_or_default();
     assert!(message.contains(&large), "large value preserved");
     let exit = server.drain_and_exit().await;
     assert_eq!(exit, 0);

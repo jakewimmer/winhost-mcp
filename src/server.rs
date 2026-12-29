@@ -2,13 +2,18 @@
 //! MCP tool wiring: two discovery tools, thirteen diagnostic tools, and the
 //! explicitly gated execute_powershell tool.
 //!
-//! Input validation problems surface as standard MCP invalid-parameter errors
-//! before any connection. Post-dispatch failures surface as envelope-carrying
-//! tool results with truthful execution state. Scripts, remote bodies, and
-//! credentials never enter protocol errors or logs. Client cancellation
-//! arrives through the rmcp SDK: each request's `context.ct` is cancelled by
-//! the SDK on notifications/cancelled, and handlers pass that token to the
-//! runner.
+//! Input validation and target-policy rejections for a well-formed call to
+//! an available tool surface as isError tool results carrying the standard
+//! envelope (execution_state not_started, error code invalid_input, next
+//! moves) before any connection: per the MCP specification, input
+//! validation errors are tool execution errors. Post-dispatch failures
+//! surface as envelope-carrying tool results with truthful execution
+//! state. Malformed requests, unknown tools, and the startup-disabled
+//! execute_powershell remain JSON-RPC protocol errors. Scripts, remote
+//! bodies, and credentials never enter protocol errors or logs. Client
+//! cancellation arrives through the rmcp SDK: each request's `context.ct`
+//! is cancelled by the SDK on notifications/cancelled, and handlers pass
+//! that token to the runner.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -30,7 +35,8 @@ use crate::response::ExecutionState;
 use crate::tools::diagnostics as diag;
 use crate::tools::execution as exec;
 use crate::tools::{
-    envelope_result, invalid_parameter_with_moves, run_diagnostic, verdict_to_envelope,
+    envelope_result, invalid_parameter_with_moves, run_diagnostic, validation_error_result,
+    verdict_to_envelope,
 };
 
 /// Parse an RFC 3339 UTC timestamp, requiring an explicit offset so the
@@ -79,13 +85,11 @@ impl<T: Transport> WinHostServer<T> {
 
     /// Validate and assemble SortBy/Order parameters for a list tool.
     fn sort_params(
-        &self,
         tool: &'static str,
         sort_by: Option<String>,
         order: Option<String>,
-    ) -> Result<Vec<(String, crate::backend::adapter::ParamValue)>, McpError> {
-        let mut parameters =
-            diag::tool_sort_by(tool, sort_by).map_err(|e| invalid_parameter_with_moves(&e))?;
+    ) -> Result<Vec<(String, crate::backend::adapter::ParamValue)>, Error> {
+        let mut parameters = diag::tool_sort_by(tool, sort_by)?;
         let default_order = diag::tool_sort_keys(tool)
             .map(|(_, default)| default)
             .unwrap_or("asc");
@@ -105,11 +109,216 @@ impl<T: Transport> WinHostServer<T> {
             } else {
                 default_order
             };
-        parameters.extend(
-            diag::sort_order(order, effective_default)
-                .map_err(|e| invalid_parameter_with_moves(&e))?,
-        );
+        parameters.extend(diag::sort_order(order, effective_default)?);
         Ok(parameters)
+    }
+
+    /// Assemble and validate the shared limit/sort parameters used by every
+    /// list-shaped diagnostic (target, limit, sort_by, order).
+    fn list_tool_params(
+        tool: &'static str,
+        params: &TargetListParams,
+    ) -> Result<Vec<(String, crate::backend::adapter::ParamValue)>, Error> {
+        let limit = diag::list_limit("limit", params.limit)?;
+        let mut parameters = Self::sort_params(tool, params.sort_by.clone(), params.order.clone())?;
+        parameters.push((
+            "Limit".to_string(),
+            crate::backend::adapter::ParamValue::Integer(i64::from(limit)),
+        ));
+        Ok(parameters)
+    }
+
+    /// Assemble and validate the parameters for query_event_logs.
+    fn query_event_logs_params(
+        params: &QueryEventLogsParams,
+    ) -> Result<Vec<(String, crate::backend::adapter::ParamValue)>, Error> {
+        let max_events = diag::event_limit("max_events", params.max_events)?;
+        let (start, end) = match (params.start_utc.as_deref(), params.end_utc.as_deref()) {
+            // Explicit range: any history the target retains (no lookback cap).
+            (Some(raw_start), Some(raw_end)) => {
+                let start = parse_utc_timestamp("start_utc", raw_start)?;
+                let end = parse_utc_timestamp("end_utc", raw_end)?;
+                if start > end {
+                    return Err(Error::InvalidParameter {
+                        name: "start_utc",
+                        reason: "must not be after end_utc".into(),
+                    });
+                }
+                (Some(start), Some(end))
+            }
+            // One explicit bound: honored as given (open-ended on the other side).
+            (Some(raw_start), None) => (Some(parse_utc_timestamp("start_utc", raw_start)?), None),
+            (None, Some(raw_end)) => (None, Some(parse_utc_timestamp("end_utc", raw_end)?)),
+            // Default window: the last 24 hours.
+            (None, None) => {
+                let end = chrono::Utc::now();
+                let start = end
+                    - chrono::Duration::hours(i64::from(crate::limits::DEFAULT_EVENT_WINDOW_HOURS));
+                (Some(start), Some(end))
+            }
+        };
+        let channel = params.channel.trim().to_string();
+        if channel.is_empty() {
+            return Err(Error::InvalidParameter {
+                name: "channel",
+                reason: "must not be empty".into(),
+            });
+        }
+        let mut parameters = vec![
+            (
+                "Channel".to_string(),
+                crate::backend::adapter::ParamValue::Text(channel),
+            ),
+            (
+                "MaxEvents".to_string(),
+                crate::backend::adapter::ParamValue::Integer(i64::from(max_events)),
+            ),
+        ];
+        if let Some(start) = start {
+            parameters.push((
+                "StartUtc".to_string(),
+                crate::backend::adapter::ParamValue::Timestamp(start),
+            ));
+        }
+        if let Some(end) = end {
+            parameters.push((
+                "EndUtc".to_string(),
+                crate::backend::adapter::ParamValue::Timestamp(end),
+            ));
+        }
+        if let Some(provider) = params
+            .provider
+            .as_deref()
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+        {
+            parameters.push((
+                "Provider".to_string(),
+                crate::backend::adapter::ParamValue::Text(provider.to_string()),
+            ));
+        }
+        if let Some(ids) = &params.ids {
+            parameters.push((
+                "Ids".to_string(),
+                crate::backend::adapter::ParamValue::List(
+                    ids.iter()
+                        .map(|id| crate::backend::adapter::ParamValue::Integer(i64::from(*id)))
+                        .collect(),
+                ),
+            ));
+        }
+        parameters.extend(diag::event_levels(params.severity.clone())?);
+        Ok(parameters)
+    }
+
+    /// Assemble and validate the parameters for list_services.
+    fn list_services_params(
+        params: &ListServicesParams,
+    ) -> Result<Vec<(String, crate::backend::adapter::ParamValue)>, Error> {
+        let limit = diag::list_limit("limit", params.limit)?;
+        let mut parameters = diag::names_param("names", params.names.clone())?;
+        parameters.extend(diag::service_status(params.status.clone())?);
+        parameters.extend(Self::sort_params(
+            "list_services",
+            params.sort_by.clone(),
+            params.order.clone(),
+        )?);
+        parameters.push((
+            "Limit".to_string(),
+            crate::backend::adapter::ParamValue::Integer(i64::from(limit)),
+        ));
+        Ok(parameters)
+    }
+
+    /// Assemble and validate the parameters for list_processes.
+    fn list_processes_params(
+        params: &ListProcessesParams,
+    ) -> Result<Vec<(String, crate::backend::adapter::ParamValue)>, Error> {
+        let limit = diag::list_limit("limit", params.limit)?;
+        let mut parameters = diag::names_param("names", params.names.clone())?;
+        parameters.extend(diag::pids_param(params.pids.clone())?);
+        parameters.extend(diag::process_sort_by(params.sort_by.clone())?);
+        let sort_key = parameters
+            .iter()
+            .find(|(name, _)| name == "SortBy")
+            .and_then(|(_, value)| match value {
+                crate::backend::adapter::ParamValue::Text(text) => Some(text.as_str()),
+                _ => None,
+            })
+            .unwrap_or("pid")
+            .to_string();
+        let effective_default: &'static str = if sort_key == "cpu" || sort_key == "memory" {
+            "desc"
+        } else {
+            "asc"
+        };
+        parameters.extend(diag::sort_order(params.order.clone(), effective_default)?);
+        parameters.push((
+            "Limit".to_string(),
+            crate::backend::adapter::ParamValue::Integer(i64::from(limit)),
+        ));
+        Ok(parameters)
+    }
+
+    /// Assemble and validate the parameters for get_network_connections.
+    fn network_connections_params(
+        params: &GetNetworkConnectionsParams,
+    ) -> Result<Vec<(String, crate::backend::adapter::ParamValue)>, Error> {
+        let limit = diag::list_limit("limit", params.limit)?;
+        let mut parameters = diag::tcp_states(params.states.clone())?;
+        parameters.extend(diag::pids_param(params.pids.clone())?);
+        parameters.extend(Self::sort_params(
+            "get_network_connections",
+            params.sort_by.clone(),
+            params.order.clone(),
+        )?);
+        parameters.push((
+            "Limit".to_string(),
+            crate::backend::adapter::ParamValue::Integer(i64::from(limit)),
+        ));
+        Ok(parameters)
+    }
+
+    /// Assemble and validate the parameters for get_performance_counters.
+    fn performance_counters_params(
+        params: &GetPerformanceCountersParams,
+    ) -> Result<Vec<(String, crate::backend::adapter::ParamValue)>, Error> {
+        if params.paths.len() > crate::limits::MAX_COUNTER_PATHS {
+            return Err(Error::InvalidParameter {
+                name: "paths",
+                reason: format!("accepts at most {} paths", crate::limits::MAX_COUNTER_PATHS),
+            });
+        }
+        for path in &params.paths {
+            if path.trim().is_empty() {
+                return Err(Error::InvalidParameter {
+                    name: "paths",
+                    reason: "paths must not be empty".into(),
+                });
+            }
+        }
+        let samples = diag::counter_samples(params.sample_count)?;
+        let interval = diag::counter_interval(params.interval_seconds)?;
+        Ok(vec![
+            (
+                "Paths".to_string(),
+                crate::backend::adapter::ParamValue::List(
+                    params
+                        .paths
+                        .iter()
+                        .map(|p| crate::backend::adapter::ParamValue::Text(p.clone()))
+                        .collect(),
+                ),
+            ),
+            (
+                "SampleCount".to_string(),
+                crate::backend::adapter::ParamValue::Integer(i64::from(samples)),
+            ),
+            (
+                "IntervalSeconds".to_string(),
+                crate::backend::adapter::ParamValue::Integer(i64::from(interval)),
+            ),
+        ])
     }
 
     /// Run one diagnostic tool end to end.
@@ -147,15 +356,39 @@ impl<T: Transport> WinHostServer<T> {
             };
             return Err(invalid_parameter_with_moves(&error));
         }
-        let params = exec::build_params(script).map_err(|e| invalid_parameter_with_moves(&e))?;
-        let deadline = exec::effective_deadline(
+        // Validation failures for an available tool are isError tool results.
+        let params = match exec::build_params(script) {
+            Ok(params) => params,
+            Err(error) => {
+                return Ok(validation_error_result(
+                    "execute_powershell",
+                    target,
+                    &error,
+                ));
+            }
+        };
+        let deadline = match exec::effective_deadline(
             timeout_secs.map(Duration::from_secs),
             self.config.limits.execution_deadline,
-        )
-        .map_err(|e| invalid_parameter_with_moves(&e))?;
+        ) {
+            Ok(deadline) => deadline,
+            Err(error) => {
+                return Ok(validation_error_result(
+                    "execute_powershell",
+                    target,
+                    &error,
+                ));
+            }
+        };
         let resolved = match self.config.resolve_target(target) {
             Ok(resolved) => resolved,
-            Err(error) => return Err(invalid_parameter_with_moves(&error)),
+            Err(error) => {
+                return Ok(validation_error_result(
+                    "execute_powershell",
+                    target,
+                    &error,
+                ));
+            }
         };
         let request_id = crate::tools::new_request_id();
         let normalized_target = target.trim().to_ascii_lowercase();
@@ -450,13 +683,16 @@ impl<T: Transport> WinHostServer<T> {
         Parameters(params): Parameters<TargetListParams>,
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, McpError> {
-        let limit = diag::list_limit("limit", params.limit)
-            .map_err(|e| invalid_parameter_with_moves(&e))?;
-        let mut parameters = self.sort_params("list_event_logs", params.sort_by, params.order)?;
-        parameters.push((
-            "Limit".to_string(),
-            crate::backend::adapter::ParamValue::Integer(i64::from(limit)),
-        ));
+        let parameters = match Self::list_tool_params("list_event_logs", &params) {
+            Ok(parameters) => parameters,
+            Err(error) => {
+                return Ok(validation_error_result(
+                    "list_event_logs",
+                    &params.target,
+                    &error,
+                ));
+            }
+        };
         self.diagnostic(
             "list_event_logs",
             &params.target,
@@ -481,99 +717,16 @@ impl<T: Transport> WinHostServer<T> {
         Parameters(params): Parameters<QueryEventLogsParams>,
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, McpError> {
-        let max_events = diag::event_limit("max_events", params.max_events)
-            .map_err(|e| invalid_parameter_with_moves(&e))?;
-        let (start, end) = match (params.start_utc.as_deref(), params.end_utc.as_deref()) {
-            // Explicit range: any history the target retains (no lookback cap).
-            (Some(raw_start), Some(raw_end)) => {
-                let start = parse_utc_timestamp("start_utc", raw_start)
-                    .map_err(|e| invalid_parameter_with_moves(&e))?;
-                let end = parse_utc_timestamp("end_utc", raw_end)
-                    .map_err(|e| invalid_parameter_with_moves(&e))?;
-                if start > end {
-                    return Err(invalid_parameter_with_moves(&Error::InvalidParameter {
-                        name: "start_utc",
-                        reason: "must not be after end_utc".into(),
-                    }));
-                }
-                (Some(start), Some(end))
-            }
-            // One explicit bound: honored as given (open-ended on the other side).
-            (Some(raw_start), None) => (
-                Some(
-                    parse_utc_timestamp("start_utc", raw_start)
-                        .map_err(|e| invalid_parameter_with_moves(&e))?,
-                ),
-                None,
-            ),
-            (None, Some(raw_end)) => (
-                None,
-                Some(
-                    parse_utc_timestamp("end_utc", raw_end)
-                        .map_err(|e| invalid_parameter_with_moves(&e))?,
-                ),
-            ),
-            // Default window: the last 24 hours.
-            (None, None) => {
-                let end = chrono::Utc::now();
-                let start = end
-                    - chrono::Duration::hours(i64::from(crate::limits::DEFAULT_EVENT_WINDOW_HOURS));
-                (Some(start), Some(end))
+        let parameters = match Self::query_event_logs_params(&params) {
+            Ok(parameters) => parameters,
+            Err(error) => {
+                return Ok(validation_error_result(
+                    "query_event_logs",
+                    &params.target,
+                    &error,
+                ));
             }
         };
-        let channel = params.channel.trim().to_string();
-        if channel.is_empty() {
-            return Err(invalid_parameter_with_moves(&Error::InvalidParameter {
-                name: "channel",
-                reason: "must not be empty".into(),
-            }));
-        }
-        let mut parameters = vec![
-            (
-                "Channel".to_string(),
-                crate::backend::adapter::ParamValue::Text(channel),
-            ),
-            (
-                "MaxEvents".to_string(),
-                crate::backend::adapter::ParamValue::Integer(i64::from(max_events)),
-            ),
-        ];
-        if let Some(start) = start {
-            parameters.push((
-                "StartUtc".to_string(),
-                crate::backend::adapter::ParamValue::Timestamp(start),
-            ));
-        }
-        if let Some(end) = end {
-            parameters.push((
-                "EndUtc".to_string(),
-                crate::backend::adapter::ParamValue::Timestamp(end),
-            ));
-        }
-        if let Some(provider) = params
-            .provider
-            .as_deref()
-            .map(str::trim)
-            .filter(|p| !p.is_empty())
-        {
-            parameters.push((
-                "Provider".to_string(),
-                crate::backend::adapter::ParamValue::Text(provider.to_string()),
-            ));
-        }
-        if let Some(ids) = &params.ids {
-            parameters.push((
-                "Ids".to_string(),
-                crate::backend::adapter::ParamValue::List(
-                    ids.iter()
-                        .map(|id| crate::backend::adapter::ParamValue::Integer(i64::from(*id)))
-                        .collect(),
-                ),
-            ));
-        }
-        parameters.extend(
-            diag::event_levels(params.severity).map_err(|e| invalid_parameter_with_moves(&e))?,
-        );
         self.diagnostic(
             "query_event_logs",
             &params.target,
@@ -598,18 +751,16 @@ impl<T: Transport> WinHostServer<T> {
         Parameters(params): Parameters<ListServicesParams>,
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, McpError> {
-        let limit = diag::list_limit("limit", params.limit)
-            .map_err(|e| invalid_parameter_with_moves(&e))?;
-        let mut parameters = diag::names_param("names", params.names)
-            .map_err(|e| invalid_parameter_with_moves(&e))?;
-        parameters.extend(
-            diag::service_status(params.status).map_err(|e| invalid_parameter_with_moves(&e))?,
-        );
-        parameters.extend(self.sort_params("list_services", params.sort_by, params.order)?);
-        parameters.push((
-            "Limit".to_string(),
-            crate::backend::adapter::ParamValue::Integer(i64::from(limit)),
-        ));
+        let parameters = match Self::list_services_params(&params) {
+            Ok(parameters) => parameters,
+            Err(error) => {
+                return Ok(validation_error_result(
+                    "list_services",
+                    &params.target,
+                    &error,
+                ));
+            }
+        };
         self.diagnostic(
             "list_services",
             &params.target,
@@ -634,37 +785,16 @@ impl<T: Transport> WinHostServer<T> {
         Parameters(params): Parameters<ListProcessesParams>,
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, McpError> {
-        let limit = diag::list_limit("limit", params.limit)
-            .map_err(|e| invalid_parameter_with_moves(&e))?;
-        let mut parameters = diag::names_param("names", params.names)
-            .map_err(|e| invalid_parameter_with_moves(&e))?;
-        parameters
-            .extend(diag::pids_param(params.pids).map_err(|e| invalid_parameter_with_moves(&e))?);
-        parameters.extend(
-            diag::process_sort_by(params.sort_by).map_err(|e| invalid_parameter_with_moves(&e))?,
-        );
-        let sort_key = parameters
-            .iter()
-            .find(|(name, _)| name == "SortBy")
-            .and_then(|(_, value)| match value {
-                crate::backend::adapter::ParamValue::Text(text) => Some(text.as_str()),
-                _ => None,
-            })
-            .unwrap_or("pid")
-            .to_string();
-        let effective_default: &'static str = if sort_key == "cpu" || sort_key == "memory" {
-            "desc"
-        } else {
-            "asc"
+        let parameters = match Self::list_processes_params(&params) {
+            Ok(parameters) => parameters,
+            Err(error) => {
+                return Ok(validation_error_result(
+                    "list_processes",
+                    &params.target,
+                    &error,
+                ));
+            }
         };
-        parameters.extend(
-            diag::sort_order(params.order, effective_default)
-                .map_err(|e| invalid_parameter_with_moves(&e))?,
-        );
-        parameters.push((
-            "Limit".to_string(),
-            crate::backend::adapter::ParamValue::Integer(i64::from(limit)),
-        ));
         self.diagnostic(
             "list_processes",
             &params.target,
@@ -689,13 +819,16 @@ impl<T: Transport> WinHostServer<T> {
         Parameters(params): Parameters<TargetListParams>,
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, McpError> {
-        let limit = diag::list_limit("limit", params.limit)
-            .map_err(|e| invalid_parameter_with_moves(&e))?;
-        let mut parameters = self.sort_params("get_disk_usage", params.sort_by, params.order)?;
-        parameters.push((
-            "Limit".to_string(),
-            crate::backend::adapter::ParamValue::Integer(i64::from(limit)),
-        ));
+        let parameters = match Self::list_tool_params("get_disk_usage", &params) {
+            Ok(parameters) => parameters,
+            Err(error) => {
+                return Ok(validation_error_result(
+                    "get_disk_usage",
+                    &params.target,
+                    &error,
+                ));
+            }
+        };
         self.diagnostic(
             "get_disk_usage",
             &params.target,
@@ -720,14 +853,16 @@ impl<T: Transport> WinHostServer<T> {
         Parameters(params): Parameters<TargetListParams>,
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, McpError> {
-        let limit = diag::list_limit("limit", params.limit)
-            .map_err(|e| invalid_parameter_with_moves(&e))?;
-        let mut parameters =
-            self.sort_params("get_network_adapters", params.sort_by, params.order)?;
-        parameters.push((
-            "Limit".to_string(),
-            crate::backend::adapter::ParamValue::Integer(i64::from(limit)),
-        ));
+        let parameters = match Self::list_tool_params("get_network_adapters", &params) {
+            Ok(parameters) => parameters,
+            Err(error) => {
+                return Ok(validation_error_result(
+                    "get_network_adapters",
+                    &params.target,
+                    &error,
+                ));
+            }
+        };
         self.diagnostic(
             "get_network_adapters",
             &params.target,
@@ -752,21 +887,16 @@ impl<T: Transport> WinHostServer<T> {
         Parameters(params): Parameters<GetNetworkConnectionsParams>,
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, McpError> {
-        let limit = diag::list_limit("limit", params.limit)
-            .map_err(|e| invalid_parameter_with_moves(&e))?;
-        let mut parameters =
-            diag::tcp_states(params.states).map_err(|e| invalid_parameter_with_moves(&e))?;
-        parameters
-            .extend(diag::pids_param(params.pids).map_err(|e| invalid_parameter_with_moves(&e))?);
-        parameters.extend(self.sort_params(
-            "get_network_connections",
-            params.sort_by,
-            params.order,
-        )?);
-        parameters.push((
-            "Limit".to_string(),
-            crate::backend::adapter::ParamValue::Integer(i64::from(limit)),
-        ));
+        let parameters = match Self::network_connections_params(&params) {
+            Ok(parameters) => parameters,
+            Err(error) => {
+                return Ok(validation_error_result(
+                    "get_network_connections",
+                    &params.target,
+                    &error,
+                ));
+            }
+        };
         self.diagnostic(
             "get_network_connections",
             &params.target,
@@ -791,14 +921,16 @@ impl<T: Transport> WinHostServer<T> {
         Parameters(params): Parameters<TargetListParams>,
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, McpError> {
-        let limit = diag::list_limit("limit", params.limit)
-            .map_err(|e| invalid_parameter_with_moves(&e))?;
-        let mut parameters =
-            self.sort_params("get_installed_updates", params.sort_by, params.order)?;
-        parameters.push((
-            "Limit".to_string(),
-            crate::backend::adapter::ParamValue::Integer(i64::from(limit)),
-        ));
+        let parameters = match Self::list_tool_params("get_installed_updates", &params) {
+            Ok(parameters) => parameters,
+            Err(error) => {
+                return Ok(validation_error_result(
+                    "get_installed_updates",
+                    &params.target,
+                    &error,
+                ));
+            }
+        };
         self.diagnostic(
             "get_installed_updates",
             &params.target,
@@ -823,14 +955,16 @@ impl<T: Transport> WinHostServer<T> {
         Parameters(params): Parameters<TargetListParams>,
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, McpError> {
-        let limit = diag::list_limit("limit", params.limit)
-            .map_err(|e| invalid_parameter_with_moves(&e))?;
-        let mut parameters =
-            self.sort_params("get_scheduled_tasks", params.sort_by, params.order)?;
-        parameters.push((
-            "Limit".to_string(),
-            crate::backend::adapter::ParamValue::Integer(i64::from(limit)),
-        ));
+        let parameters = match Self::list_tool_params("get_scheduled_tasks", &params) {
+            Ok(parameters) => parameters,
+            Err(error) => {
+                return Ok(validation_error_result(
+                    "get_scheduled_tasks",
+                    &params.target,
+                    &error,
+                ));
+            }
+        };
         self.diagnostic(
             "get_scheduled_tasks",
             &params.target,
@@ -855,13 +989,16 @@ impl<T: Transport> WinHostServer<T> {
         Parameters(params): Parameters<TargetListParams>,
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, McpError> {
-        let limit = diag::list_limit("limit", params.limit)
-            .map_err(|e| invalid_parameter_with_moves(&e))?;
-        let mut parameters = self.sort_params("get_driver_info", params.sort_by, params.order)?;
-        parameters.push((
-            "Limit".to_string(),
-            crate::backend::adapter::ParamValue::Integer(i64::from(limit)),
-        ));
+        let parameters = match Self::list_tool_params("get_driver_info", &params) {
+            Ok(parameters) => parameters,
+            Err(error) => {
+                return Ok(validation_error_result(
+                    "get_driver_info",
+                    &params.target,
+                    &error,
+                ));
+            }
+        };
         self.diagnostic(
             "get_driver_info",
             &params.target,
@@ -886,14 +1023,16 @@ impl<T: Transport> WinHostServer<T> {
         Parameters(params): Parameters<TargetListParams>,
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, McpError> {
-        let limit = diag::list_limit("limit", params.limit)
-            .map_err(|e| invalid_parameter_with_moves(&e))?;
-        let mut parameters =
-            self.sort_params("get_firewall_rules", params.sort_by, params.order)?;
-        parameters.push((
-            "Limit".to_string(),
-            crate::backend::adapter::ParamValue::Integer(i64::from(limit)),
-        ));
+        let parameters = match Self::list_tool_params("get_firewall_rules", &params) {
+            Ok(parameters) => parameters,
+            Err(error) => {
+                return Ok(validation_error_result(
+                    "get_firewall_rules",
+                    &params.target,
+                    &error,
+                ));
+            }
+        };
         self.diagnostic(
             "get_firewall_rules",
             &params.target,
@@ -918,44 +1057,16 @@ impl<T: Transport> WinHostServer<T> {
         Parameters(params): Parameters<GetPerformanceCountersParams>,
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, McpError> {
-        if params.paths.len() > crate::limits::MAX_COUNTER_PATHS {
-            return Err(invalid_parameter_with_moves(&Error::InvalidParameter {
-                name: "paths",
-                reason: format!("accepts at most {} paths", crate::limits::MAX_COUNTER_PATHS),
-            }));
-        }
-        for path in &params.paths {
-            if path.trim().is_empty() {
-                return Err(invalid_parameter_with_moves(&Error::InvalidParameter {
-                    name: "paths",
-                    reason: "paths must not be empty".into(),
-                }));
+        let parameters = match Self::performance_counters_params(&params) {
+            Ok(parameters) => parameters,
+            Err(error) => {
+                return Ok(validation_error_result(
+                    "get_performance_counters",
+                    &params.target,
+                    &error,
+                ));
             }
-        }
-        let samples = diag::counter_samples(params.sample_count)
-            .map_err(|e| invalid_parameter_with_moves(&e))?;
-        let interval = diag::counter_interval(params.interval_seconds)
-            .map_err(|e| invalid_parameter_with_moves(&e))?;
-        let parameters = vec![
-            (
-                "Paths".to_string(),
-                crate::backend::adapter::ParamValue::List(
-                    params
-                        .paths
-                        .iter()
-                        .map(|p| crate::backend::adapter::ParamValue::Text(p.clone()))
-                        .collect(),
-                ),
-            ),
-            (
-                "SampleCount".to_string(),
-                crate::backend::adapter::ParamValue::Integer(i64::from(samples)),
-            ),
-            (
-                "IntervalSeconds".to_string(),
-                crate::backend::adapter::ParamValue::Integer(i64::from(interval)),
-            ),
-        ];
+        };
         self.diagnostic(
             "get_performance_counters",
             &params.target,

@@ -6,7 +6,7 @@ use std::time::Duration;
 use winhost_mcp::config::{
     self, Config, ENV_ALLOW_EXECUTION, ENV_ALLOW_UNLISTED_TARGETS, Transport,
 };
-use winhost_mcp::error::Error;
+use winhost_mcp::error::{Error, ErrorKind};
 
 fn config(body: &str) -> Config {
     Config::from_file_body("test.toml", body).expect("valid config")
@@ -122,7 +122,14 @@ fn target_resolution_denial_matrix() {
         }
         let error = result.unwrap_err();
         assert!(matches!(error, Error::TargetNotAllowed { .. }), "{denied}");
-        assert!(error.is_pre_dispatch(), "denial happens before dispatch");
+        // The denial happens before any dispatch; on the wire it now
+        // surfaces as an isError tool result (error code invalid_input)
+        // rather than a JSON-RPC protocol error.
+        assert_eq!(
+            error.kind(),
+            ErrorKind::InvalidInput,
+            "{denied}: denial happens before dispatch"
+        );
     }
 
     // Empty and whitespace-only values are invalid input, not scope denials.
@@ -154,7 +161,7 @@ fn target_resolution_denial_matrix() {
             .resolve_target(hostile)
             .expect_err("hostile target must be denied");
         assert!(matches!(error, Error::InvalidParameter { .. }), "{hostile}");
-        assert!(error.is_pre_dispatch());
+        assert_eq!(error.kind(), ErrorKind::InvalidInput, "{hostile}");
     }
 }
 
@@ -163,13 +170,10 @@ fn target_resolution_denial_matrix() {
 #[test]
 fn execution_inventory_and_dispatch_gate() {
     // Disabled by default: dispatch is denied before target resolution and
-    // before any connection.
+    // before any connection. The denial stays a JSON-RPC protocol error
+    // because the tool is absent from the catalogue.
     let cfg = config("[targets.a]\nhost = \"a.example.com\"\n");
     assert!(!cfg.allow_execution);
-    let error = Error::ExecutionDisabled {
-        tool: "execute_powershell",
-    };
-    assert!(error.is_pre_dispatch());
 
     // With the flag on, target resolution still applies.
     let enabled = with_flags(

@@ -190,19 +190,6 @@ impl Error {
         }
     }
 
-    /// Whether this error means "the caller's request was rejected before any
-    /// connection or dispatch". These surface as MCP INVALID_PARAMS protocol
-    /// errors; everything else becomes a tool error result after dispatch.
-    pub fn is_pre_dispatch(&self) -> bool {
-        matches!(
-            self,
-            Error::InvalidParameter { .. }
-                | Error::TargetNotAllowed { .. }
-                | Error::ExecutionDisabled { .. }
-                | Error::ShuttingDown
-        )
-    }
-
     /// Whether execution state after this error is genuinely unknown (as
     /// opposed to a clean, locally observed terminal state).
     pub fn is_uncertain(&self) -> bool {
