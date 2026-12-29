@@ -4,3 +4,6 @@ Cargo.lock.bak
 *.local.*
 __pycache__/
 *.pyc
+
+# Session working artifacts (staged release downloads, etc.)
+.local/
