@@ -95,7 +95,7 @@ All 13 diagnostic tools run fixed, module-qualified PowerShell scripts with type
 
 - `get_system_info`: hostname, OS caption/version/build, architecture, last boot time (UTC), total/free physical memory in bytes, and PowerShell version.
 - `list_event_logs`: event log channels with record counts and last write time.
-- `query_event_logs`: queries a single channel (newest first) with optional provider, event IDs, severity, and RFC 3339 UTC `start_utc`/`end_utc` bounds. Defaults to the last 24 hours and 50 events when you pass no timestamps; explicit timestamps honor any history the target retains (no lookback cap), with deadlines and output budgets still applying. Empty results and inaccessible channels are distinguished through the error stream.
+- `query_event_logs`: queries a single channel (newest first) with optional provider, event IDs, severity, and RFC 3339 UTC `start_utc`/`end_utc` bounds. If you omit both timestamps, it defaults to the last 24 hours; passing a single bound leaves the other side open-ended, and an explicit `start_utc`/`end_utc` range can query whatever history the target retains (no lookback cap, though deadlines and output budgets still apply). Empty results and inaccessible channels are distinguished through the error stream.
 - `list_services`: service name, display name, and status, with optional exact-name and status filters. Never starts or stops services.
 - `list_processes`: PID, name, CPU duration (seconds), and working set (bytes), with optional name and PID filters. Command lines and environment variables aren't included.
 - `get_disk_usage`: drive letter, filesystem, label, health, and size/free bytes. Unsupported or absent fields come back as `null`, never `0`.
@@ -107,7 +107,7 @@ All 13 diagnostic tools run fixed, module-qualified PowerShell scripts with type
 - `get_firewall_rules`: rule name, display name, enabled state, direction, action, and profiles. Listing rules is not a full effective-policy analysis.
 - `get_performance_counters`: samples up to 16 counter paths for 1-10 samples at 1-10 second intervals within the operation deadline. Localized or unavailable counters return explanatory errors instead of fabricated numbers.
 
-List diagnostics default to `100` items and cap at `500`; `query_event_logs` defaults to `50` events over the last 24 hours (any explicit UTC start/end range is honored with no historical lookback cap). Rather than silently truncating or inventing pagination, the server probes `+1` item; if the target has more matching records than the requested limit, you get an explicit `output_limit_exceeded` error so you can narrow your filter and retry.
+List diagnostics default to `100` items, while `query_event_logs` defaults to `50` events; both cap at `500`. Rather than silently truncating or inventing pagination, the server probes `+1` item; if the target has more matching records than the requested limit, you get an explicit `output_limit_exceeded` error so you can narrow your filter and retry.
 
 ### Arbitrary PowerShell execution (opt-in)
 
