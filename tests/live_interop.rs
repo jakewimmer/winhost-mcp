@@ -21,7 +21,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use tokio_util::sync::CancellationToken;
-use winhost_mcp::backend::adapter::{ParamValue, PipelineKind, Transport};
+use winhost_mcp::backend::adapter::{ParamValue, PipelineKind};
 use winhost_mcp::backend::psrp::PsrpTransport;
 use winhost_mcp::backend::runtime::{OperationRunner, OperationSpec};
 use winhost_mcp::config::TargetConfig;
@@ -238,6 +238,9 @@ async fn live_event_query_system_channel() {
 
 // -- representative diagnostic coverage ---------------------------------------
 
+/// One catalog case: tool name, fixed script, and typed parameters.
+type CatalogCase<'a> = (&'a str, String, Vec<(String, ParamValue)>);
+
 /// Run a representative subset of the diagnostic catalog; every tool must
 /// either complete cleanly or surface a documented capability error — never a
 /// silent success with fabricated data, never a hang.
@@ -245,7 +248,7 @@ async fn live_event_query_system_channel() {
 #[ignore = "live: requires WINHOST_LIVE_TARGET, Kerberos ticket, and lab host reachability"]
 async fn live_diagnostic_catalog_representative() {
     let runner = runner();
-    let cases: Vec<(&str, String, Vec<(String, ParamValue)>)> = vec![
+    let cases: Vec<CatalogCase> = vec![
         ("get_system_info", diag::GET_SYSTEM_INFO.to_string(), vec![]),
         (
             "list_services",
