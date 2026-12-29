@@ -27,6 +27,10 @@ concurrency:
 
 permissions:
   contents: read
+  # The gate verifies the exact release commit's CI by reading workflow runs;
+  # required because this private repository's Actions API needs the scope
+  # (on the public dattobcdr-mcp it was implicitly readable).
+  actions: read
 
 env:
   CARGO_TERM_COLOR: always
