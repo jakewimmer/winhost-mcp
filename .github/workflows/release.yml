@@ -325,11 +325,12 @@ jobs:
           REPOSITORY: ${{ github.repository }}
         run: |
           New-Item -ItemType Directory -Force -Path downloads | Out-Null
-          # Authenticated download: works for both public and private
-          # repositories (the release URL alone 404s when private).
-          gh release download "$env:RELEASE_TAG" --repo "$env:REPOSITORY" --pattern "winhost-mcp-x86_64-pc-windows-msvc.zip" --dir downloads
+          # Deliberately unauthenticated: this verifies the public artifact
+          # URL that the Homebrew tap and end users rely on. A 404 here means
+          # the repository visibility breaks the distribution contract.
+          curl.exe -fsSL --retry 3 -o "downloads/winhost-mcp-x86_64-pc-windows-msvc.zip" "https://github.com/$env:REPOSITORY/releases/download/$env:RELEASE_TAG/winhost-mcp-x86_64-pc-windows-msvc.zip"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          gh release download "$env:RELEASE_TAG" --repo "$env:REPOSITORY" --pattern "SHA256SUMS" --dir downloads
+          curl.exe -fsSL --retry 3 -o "downloads/SHA256SUMS" "https://github.com/$env:REPOSITORY/releases/download/$env:RELEASE_TAG/SHA256SUMS"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Smoke the published Windows binary
         env:
