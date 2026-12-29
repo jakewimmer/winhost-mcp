@@ -86,32 +86,40 @@ Keep the boundary straight: the inventory file and the two opt-in flags only con
 
 ### Discovery
 
-- `list_targets`: returns configured aliases, nonsecret connection metadata (`host`, `transport`, `port`, `endpoint`), and the current `allow_unlisted_targets` / `allow_execution` settings. Runs locally with no host connectivity.
-- `get_target_info`: connects to the target over strict Kerberos and returns connection settings plus observed hostname, OS version, and PowerShell version/edition. It doesn't preflight individual diagnostic cmdlets; missing cmdlets or JEA restrictions surface as per-tool errors.
+| Tool | What it does | Notes |
+| --- | --- | --- |
+| `list_targets` | Returns configured aliases, nonsecret connection metadata (`host`, `transport`, `port`, `endpoint`), and the current `allow_unlisted_targets` / `allow_execution` settings. | Runs locally with no host connectivity. |
+| `get_target_info` | Connects over strict Kerberos and returns connection settings plus observed hostname, OS version, and PowerShell version/edition. | Doesn't preflight individual diagnostic cmdlets; missing cmdlets or JEA restrictions surface as per-tool errors. |
 
 ### Read-only diagnostics
 
 All 13 diagnostic tools run fixed, module-qualified PowerShell scripts with typed parameters bound on the target side; caller input is never interpolated into script text.
 
-- `get_system_info`: hostname, OS caption/version/build, architecture, last boot time (UTC), total/free physical memory in bytes, and PowerShell version.
-- `list_event_logs`: event log channels with record counts and last write time.
-- `query_event_logs`: queries a single channel (newest first) with optional provider, event IDs, severity, and RFC 3339 UTC `start_utc`/`end_utc` bounds. If you omit both timestamps, it defaults to the last 24 hours; passing a single bound leaves the other side open-ended, and an explicit `start_utc`/`end_utc` range can query whatever history the target retains (no lookback cap, though deadlines and output budgets still apply). Empty results and inaccessible channels are distinguished through the error stream.
-- `list_services`: service name, display name, and status, with optional exact-name and status filters. Never starts or stops services.
-- `list_processes`: PID, name, CPU duration (seconds), and working set (bytes), with optional name and PID filters. Command lines and environment variables aren't included.
-- `get_disk_usage`: drive letter, filesystem, label, health, and size/free bytes. Unsupported or absent fields come back as `null`, never `0`.
-- `get_network_adapters`: interface name, index, description, status, link speed (bits/s), and MAC address.
-- `get_network_connections`: TCP local/remote endpoints, state, and owning PID, with optional state and PID filters.
-- `get_installed_updates`: quick-fix engineering updates via `Get-HotFix` (ID, description, install date, installing account). That's useful for quick triage, not complete update history or patch-compliance proof.
-- `get_scheduled_tasks`: task path, name, state, and principal. Executable arguments and task XML are omitted by default.
-- `get_driver_info`: signed PnP drivers (device name, manufacturer, version, date, signature status, provider).
-- `get_firewall_rules`: rule name, display name, enabled state, direction, action, and profiles. Listing rules is not a full effective-policy analysis.
-- `get_performance_counters`: samples up to 16 counter paths for 1-10 samples at 1-10 second intervals within the operation deadline. Localized or unavailable counters return explanatory errors instead of fabricated numbers.
+| Tool | What it returns | Notes |
+| --- | --- | --- |
+| `get_system_info` | Hostname, OS caption/version/build, architecture, last boot time (UTC), total/free physical memory in bytes, and PowerShell version. | - |
+| `list_event_logs` | Event log channels with record counts and last write time. | - |
+| `query_event_logs` | Events from a single channel (newest first), with optional provider, event IDs, severity, and RFC 3339 UTC `start_utc`/`end_utc` bounds. | Defaults to 50 events over the last 24 hours (see below). Empty results and inaccessible channels are distinguished through the error stream. |
+| `list_services` | Service name, display name, and status, with optional exact-name and status filters. | Never starts or stops services. |
+| `list_processes` | PID, name, CPU duration (seconds), and working set (bytes), with optional name and PID filters. | Command lines and environment variables aren't included. |
+| `get_disk_usage` | Drive letter, filesystem, label, health, and size/free bytes. | Unsupported or absent fields come back as `null`, never `0`. |
+| `get_network_adapters` | Interface name, index, description, status, link speed (bits/s), and MAC address. | - |
+| `get_network_connections` | TCP local/remote endpoints, state, and owning PID, with optional state and PID filters. | - |
+| `get_installed_updates` | Quick-fix engineering updates via `Get-HotFix` (ID, description, install date, installing account). | Useful for quick triage, not complete update history or patch-compliance proof. |
+| `get_scheduled_tasks` | Task path, name, state, and principal. | Executable arguments and task XML are omitted by default. |
+| `get_driver_info` | Signed PnP drivers (device name, manufacturer, version, date, signature status, provider). | - |
+| `get_firewall_rules` | Rule name, display name, enabled state, direction, action, and profiles. | Listing rules is not a full effective-policy analysis. |
+| `get_performance_counters` | Up to 16 counter paths sampled 1-10 times at 1-10 second intervals within the operation deadline. | Localized or unavailable counters return explanatory errors instead of fabricated numbers. |
 
-List diagnostics default to `100` items, while `query_event_logs` defaults to `50` events; both cap at `500`. Rather than silently truncating or inventing pagination, the server probes `+1` item; if the target has more matching records than the requested limit, you get an explicit `output_limit_exceeded` error so you can narrow your filter and retry.
+List diagnostics default to `100` items, while `query_event_logs` defaults to `50` events; both cap at `500`. Rather than silently truncating or inventing pagination, the server probes `+1` item; if the target has more matching records than the requested limit, you get an explicit `output_limit_exceeded` error so you can narrow your filter and retry. For `query_event_logs`, omitting both timestamps defaults to the last 24 hours, passing a single bound leaves the other side open-ended, and an explicit `start_utc`/`end_utc` range queries whatever history the target retains (no lookback cap, though deadlines and output budgets still apply).
 
 ### Arbitrary PowerShell execution (opt-in)
 
-When started with `--allow-execution`, the server exposes `execute_powershell` (taking `target`, `script` up to 64 KiB, and an optional `timeout_secs` capped by the configured execution deadline).
+| Tool | What it does | Notes |
+| --- | --- | --- |
+| `execute_powershell` | Runs a PowerShell `script` (up to 64 KiB) noninteractively on `target`, with an optional `timeout_secs` capped by the configured execution deadline. | Disabled and absent from `tools/list` unless started with `--allow-execution`; direct calls are denied until enabled. |
+
+Key behavior and risks when `--allow-execution` is enabled:
 
 - **Noninteractive:** host prompts fail explicitly rather than hanging indefinitely.
 - **Fresh runspace per call:** each invocation opens a fresh single-runspace `RunspacePool` and closes it when done. Variables, functions, and working directory don't carry over between calls, and a script can't redefine cmdlets for later diagnostics. That isolates calls from each other; it is **not** a sandbox.
