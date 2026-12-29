@@ -462,7 +462,7 @@ mod tests {
                 .unwrap()
                 .contains("serialized response exceeded")
         );
-        assert_eq!(value["next_moves"][0]["action"], "retry_with_filter");
+        assert_eq!(value["next_moves"][0]["action"], "retry_with_larger_limit");
     }
 
     #[test]

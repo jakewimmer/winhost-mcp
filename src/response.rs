@@ -49,15 +49,6 @@ impl NextMove {
         Self { action, hint, args }
     }
 
-    /// Suggest narrowing output with a filter after an overflow.
-    fn narrow_filter(filter_key: &str) -> Self {
-        Self::new(
-            "retry_with_filter",
-            "narrow the result set with a filter to fit within the output budget",
-            json!({ "filter": { filter_key: null } }),
-        )
-    }
-
     fn retry_later(target: &str) -> Self {
         Self::new(
             "retry_later",
@@ -175,8 +166,12 @@ impl Envelope {
     }
 
     /// Static next moves after an output-budget overflow.
-    pub fn next_moves_overflow(filter_key: &str) -> Vec<NextMove> {
-        vec![NextMove::narrow_filter(filter_key)]
+    pub fn next_moves_overflow() -> Vec<NextMove> {
+        vec![NextMove::new(
+            "retry_with_larger_limit",
+            "raise the limit parameter (up to 500) or add filters to narrow the result set",
+            json!({}),
+        )]
     }
 
     /// Static next moves for a deadline.
@@ -201,7 +196,7 @@ impl Envelope {
     pub fn next_moves_unknown() -> Vec<NextMove> {
         vec![NextMove::new(
             "verify_state",
-            "the terminal state is unknown; re-run the operation to observe current state rather than assuming either outcome",
+            "the terminal state is unknown; inspect the target's current state with read-only diagnostics before deciding anything, and treat non-idempotent scripts as potentially half-applied",
             json!({}),
         )]
     }
@@ -259,17 +254,17 @@ impl Envelope {
     }
 
     /// Choose next moves for a post-dispatch error by kind.
-    pub fn next_moves_for_kind(kind: ErrorKind, _target: &str, _filter_key: &str) -> Vec<NextMove> {
+    pub fn next_moves_for_kind(kind: ErrorKind, target: &str, _filter_key: &str) -> Vec<NextMove> {
         match kind {
             ErrorKind::InvalidInput => Self::next_moves_invalid_input(),
             ErrorKind::Auth => Self::next_moves_auth(),
             ErrorKind::Unavailable => Self::next_moves_unavailable(),
-            ErrorKind::Busy => Self::next_moves_busy("local"),
+            ErrorKind::Busy => Self::next_moves_busy(target),
             ErrorKind::Deadline => Self::next_moves_deadline(),
-            ErrorKind::OutputLimit => Self::next_moves_overflow("filter"),
+            ErrorKind::OutputLimit => Self::next_moves_overflow(),
             ErrorKind::Cancelled => vec![NextMove::new(
                 "retry_or_narrow",
-                "the operation was stopped before completion; retry, or narrow the request so it finishes within the deadline",
+                "the operation was stopped before completion; inspect the target's current state with read-only diagnostics before re-running, and treat non-idempotent scripts as potentially half-applied",
                 json!({}),
             )],
             ErrorKind::RemoteFailed => vec![NextMove::new(
@@ -348,7 +343,7 @@ mod tests {
         assert!(
             serde_json::to_string(&moves)
                 .unwrap()
-                .contains("re-run the operation")
+                .contains("read-only diagnostics")
         );
     }
 
@@ -360,6 +355,7 @@ mod tests {
                 ErrorKind::InvalidInput,
                 "invalid_input",
                 "fix_parameters",
+                "correct the rejected parameter values and retry",
                 ExecutionState::NotStarted,
                 Error::InvalidParameter {
                     name: "x",
@@ -370,6 +366,7 @@ mod tests {
                 ErrorKind::Auth,
                 "auth_failed",
                 "check_credentials",
+                "strict Kerberos is required; verify the operator-side credential cache (Linux) or domain join (Windows) is valid for this target",
                 ExecutionState::NotStarted,
                 Error::AuthFailed {
                     alias: hostile.into(),
@@ -379,6 +376,7 @@ mod tests {
                 ErrorKind::Unavailable,
                 "target_unavailable",
                 "check_target_capability",
+                "the command or endpoint may be absent on this target; use get_target_info to inspect observed capabilities",
                 ExecutionState::NotStarted,
                 Error::Connect {
                     alias: hostile.into(),
@@ -388,6 +386,7 @@ mod tests {
                 ErrorKind::Busy,
                 "target_busy",
                 "retry_later",
+                "the target is busy; retry after the current operation finishes",
                 ExecutionState::NotStarted,
                 Error::TargetBusy {
                     alias: hostile.into(),
@@ -397,6 +396,7 @@ mod tests {
                 ErrorKind::Deadline,
                 "deadline_exceeded",
                 "retry_with_shorter_scope",
+                "retry with a narrower time window or fewer items, or ask the operator to raise limits.deadline_secs in the configuration",
                 ExecutionState::Cancelled,
                 Error::Deadline {
                     alias: hostile.into(),
@@ -406,7 +406,8 @@ mod tests {
             (
                 ErrorKind::OutputLimit,
                 "output_limit_exceeded",
-                "retry_with_filter",
+                "retry_with_larger_limit",
+                "raise the limit parameter (up to 500) or add filters to narrow the result set",
                 ExecutionState::Completed,
                 Error::ResponseOverflow { limit_bytes: 10 },
             ),
@@ -414,6 +415,7 @@ mod tests {
                 ErrorKind::Cancelled,
                 "cancelled",
                 "retry_or_narrow",
+                "the operation was stopped before completion; inspect the target's current state with read-only diagnostics before re-running, and treat non-idempotent scripts as potentially half-applied",
                 ExecutionState::Cancelled,
                 Error::Cancelled,
             ),
@@ -421,6 +423,7 @@ mod tests {
                 ErrorKind::RemoteFailed,
                 "remote_failed",
                 "inspect_error_stream",
+                "the remote pipeline reported errors; inspect the returned error stream data before retrying",
                 ExecutionState::Completed,
                 Error::RemotePipelineFailed,
             ),
@@ -428,6 +431,7 @@ mod tests {
                 ErrorKind::Unknown,
                 "outcome_unknown",
                 "verify_state",
+                "the terminal state is unknown; inspect the target's current state with read-only diagnostics before deciding anything, and treat non-idempotent scripts as potentially half-applied",
                 ExecutionState::Unknown,
                 Error::UnknownOutcome {
                     alias: hostile.into(),
@@ -435,18 +439,26 @@ mod tests {
             ),
         ];
 
-        for (kind, code, action, state, error) in cases {
+        for (kind, code, action, hint, state, error) in cases {
             assert_eq!(kind.code(), code);
             let moves = Envelope::next_moves_for_kind(kind, hostile, hostile);
             assert_eq!(
                 moves.iter().map(|item| item.action).collect::<Vec<_>>(),
                 vec![action]
             );
+            assert_eq!(moves[0].hint, hint, "{kind:?} hint");
             let moves_json = serde_json::to_string(&moves).unwrap();
-            assert!(
-                !moves_json.contains(hostile),
-                "{kind:?} moves must be static"
-            );
+            if matches!(kind, ErrorKind::Busy) {
+                // The busy move suggests retrying the same target alias; that
+                // alias is the envelope's own target value, not new
+                // target-controlled text.
+                assert_eq!(moves[0].args["target"], json!(hostile));
+            } else {
+                assert!(
+                    !moves_json.contains(hostile),
+                    "{kind:?} moves must be static"
+                );
+            }
 
             let envelope = Envelope::failure(
                 "safe-alias".into(),

@@ -5,20 +5,18 @@
 //! Input validation problems surface as standard MCP invalid-parameter errors
 //! before any connection. Post-dispatch failures surface as envelope-carrying
 //! tool results with truthful execution state. Scripts, remote bodies, and
-//! credentials never enter protocol errors or logs. Per-request cancellation
-//! tokens are registered here and cancelled on MCP cancelled notifications.
+//! credentials never enter protocol errors or logs. Client cancellation
+//! arrives through the rmcp SDK: each request's `context.ct` is cancelled by
+//! the SDK on notifications/cancelled, and handlers pass that token to the
+//! runner.
 
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use rmcp::handler::server::router::tool::ToolRouter;
 use rmcp::handler::server::wrapper::Parameters;
-use rmcp::model::{
-    CallToolResult, CancelledNotificationParam, ErrorCode, Implementation, ServerCapabilities,
-    ServerConfig,
-};
-use rmcp::service::{NotificationContext, RequestContext, RoleServer};
+use rmcp::model::{CallToolResult, ErrorCode, Implementation, ServerCapabilities, ServerConfig};
+use rmcp::service::{RequestContext, RoleServer};
 use rmcp::{ErrorData as McpError, ServerHandler, ServiceExt, tool, tool_handler, tool_router};
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
@@ -34,9 +32,6 @@ use crate::tools::execution as exec;
 use crate::tools::{
     envelope_result, invalid_parameter_with_moves, run_diagnostic, verdict_to_envelope,
 };
-
-/// Per-request cancellation tokens keyed by MCP request id.
-type Cancellations = Arc<Mutex<HashMap<rmcp::model::RequestId, CancellationToken>>>;
 
 /// Parse an RFC 3339 UTC timestamp, requiring an explicit offset so the
 /// instant is unambiguous.
@@ -58,7 +53,6 @@ fn parse_utc_timestamp(
 pub struct WinHostServer<T: Transport> {
     config: Arc<Config>,
     runner: Arc<OperationRunner<T>>,
-    cancellations: Cancellations,
     tool_router: ToolRouter<Self>,
 }
 
@@ -77,23 +71,8 @@ impl<T: Transport> WinHostServer<T> {
         Self {
             config: Arc::new(config),
             runner,
-            cancellations: Arc::new(Mutex::new(HashMap::new())),
             tool_router,
         }
-    }
-
-    /// Register a per-request cancellation token.
-    fn register_cancellation(&self, id: rmcp::model::RequestId) -> CancellationToken {
-        let token = CancellationToken::new();
-        self.cancellations.lock().unwrap().insert(id, token.clone());
-        token
-    }
-
-    /// Release a per-request cancellation token, returning whether it was
-    /// cancelled by the client.
-    fn release_cancellation(&self, id: &rmcp::model::RequestId) -> bool {
-        let token = self.cancellations.lock().unwrap().remove(id);
-        token.is_some_and(|token| token.is_cancelled())
     }
 
     // -- shared tool plumbing -------------------------------------------------
@@ -1086,30 +1065,11 @@ impl<T: Transport> ServerHandler for WinHostServer<T> {
             };
             return Err(invalid_parameter_with_moves(&error));
         }
-        // Register a per-request token cancelled by cancelled notifications,
-        // then route through the generated router.
-        let request_id = context.id.clone();
-        let _token = self.register_cancellation(request_id.clone());
-        let response = self
-            .tool_router
+        self.tool_router
             .call(rmcp::handler::server::tool::ToolCallContext::new(
                 self, request, context,
             ))
-            .await;
-        self.release_cancellation(&request_id);
-        response
-    }
-
-    async fn on_cancelled(
-        &self,
-        notification: CancelledNotificationParam,
-        _context: NotificationContext<RoleServer>,
-    ) {
-        if let Some(request_id) = notification.request_id
-            && let Some(token) = self.cancellations.lock().unwrap().get(&request_id)
-        {
-            token.cancel();
-        }
+            .await
     }
 }
 
@@ -1148,7 +1108,6 @@ where
 {
     let server = WinHostServer::new(config, transport);
     let runner = server.runner.clone();
-    let cancellations_registry = server.cancellations.clone();
     let running = server.serve(byte_transport).await.map_err(|error| {
         McpError::new(
             ErrorCode::INTERNAL_ERROR,
@@ -1158,15 +1117,6 @@ where
     })?;
     let result = running.waiting().await;
     runner.request_shutdown();
-    let cancellations: Vec<CancellationToken> = cancellations_registry
-        .lock()
-        .unwrap()
-        .values()
-        .cloned()
-        .collect();
-    for token in cancellations {
-        token.cancel();
-    }
     runner.finish_shutdown().await;
     result.map_err(|error| {
         McpError::new(
@@ -1213,7 +1163,7 @@ mod shutdown_tests {
         // projections stay in sync through PROJECTED_FIELDS.
         let server = WinHostServer::new(
             Config::from_file_body("t", "").unwrap(),
-            StdArc::new(crate::backend::fake::FakeTransport::new()),
+            StdArc::new(crate::backend::psrp::PsrpTransport::new()),
         );
         for (tool, fields) in crate::tools::diagnostics::PROJECTED_FIELDS {
             let route = server

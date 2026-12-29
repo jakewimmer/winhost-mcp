@@ -19,10 +19,11 @@ pub const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
 
 /// Maximum serialized size of a JSON-RPC request ID accepted by the server.
 ///
-/// Request IDs are client-chosen; larger IDs are not legitimate MCP client IDs
-/// and would inflate every response frame. The transport echoes an oversized ID
-/// in the protocol error used to reject it, so that rejected error frame can
-/// still be inflated by the client's own input.
+/// This is an implementation limit bounding response-frame size, not a
+/// protocol constraint: the MCP specification imposes no limit on request-ID
+/// length. IDs above this bound are rejected with a JSON-RPC error frame that
+/// still echoes the oversized ID, so that rejected error frame can be
+/// inflated by the client's own input.
 pub const MAX_REQUEST_ID_BYTES: usize = 128;
 
 /// Bytes reserved for the JSON-RPC wrapper around an MCP tool result.
@@ -63,6 +64,14 @@ pub const MAX_ACTIVE_OPERATIONS: usize = 4;
 
 /// Maximum one operation per target at a time.
 pub const MAX_OPERATIONS_PER_TARGET: usize = 1;
+
+/// Maximum admitted operations per rolling rate-limit window (sliding
+/// window). The MCP specification requires servers to rate-limit tool
+/// invocations; admissions are counted when they start, not when they finish.
+pub const MAX_OPERATIONS_PER_MINUTE: usize = 60;
+
+/// Length of the admission rate-limit sliding window.
+pub const OPERATION_RATE_WINDOW: Duration = Duration::from_secs(60);
 
 /// Maximum number of cached diagnostic connection pools.
 pub const MAX_CACHED_POOLS: usize = 8;

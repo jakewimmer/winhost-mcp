@@ -93,6 +93,9 @@ pub enum Error {
     #[error("the server is at its concurrency limit of {limit} operations; retry later")]
     AdmissionOverflow { limit: usize },
 
+    #[error("rate limit exceeded ({limit} operations/minute); retry later")]
+    RateLimited { limit: usize },
+
     // Transport and execution failures (payload-free).
     #[error("failed to establish a Kerberos-authenticated session to {alias}")]
     Connect { alias: String },
@@ -172,7 +175,9 @@ impl Error {
             | Error::TransportUnsupported { .. }
             | Error::CommandUnavailable { .. } => ErrorKind::Unavailable,
             Error::ShuttingDown => ErrorKind::Busy,
-            Error::TargetBusy { .. } | Error::AdmissionOverflow { .. } => ErrorKind::Busy,
+            Error::TargetBusy { .. }
+            | Error::AdmissionOverflow { .. }
+            | Error::RateLimited { .. } => ErrorKind::Busy,
             Error::Deadline { .. } => ErrorKind::Deadline,
             Error::RemotePipelineFailed => ErrorKind::RemoteFailed,
             Error::Cancelled => ErrorKind::Cancelled,

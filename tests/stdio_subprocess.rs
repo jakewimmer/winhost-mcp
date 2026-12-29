@@ -115,6 +115,10 @@ impl StdioProcess {
         .await;
         let init = self.read_frame(0).await;
         assert_eq!(
+            init["result"]["protocolVersion"], "2025-06-18",
+            "the server must echo the requested supported protocol version: {init}"
+        );
+        assert_eq!(
             init["result"]["serverInfo"]["name"], "winhost-mcp",
             "server identity: {init}"
         );
@@ -251,6 +255,51 @@ async fn stdio_oversized_string_request_id_is_rejected_and_server_continues() {
         !stderr_text.contains("panicked at") && !stderr_text.contains("stack backtrace"),
         "stderr must not contain a panic backtrace: {stderr_text}"
     );
+}
+
+#[tokio::test]
+async fn stdio_request_id_length_boundary_accepted_then_rejected() {
+    let mut server = initialized_server(&[]).await;
+    // A 126-character string ID serializes to 128 bytes (including JSON
+    // quotes) — exactly the accepted maximum.
+    let accepted_id = "a".repeat(126);
+    server
+        .send(json!({
+            "jsonrpc": "2.0",
+            "id": accepted_id,
+            "method": "tools/list"
+        }))
+        .await;
+    let response = server.read_frame_for_id(json!(accepted_id)).await;
+    assert!(
+        response["result"]["tools"].is_array(),
+        "maximum-length id accepted: {response}"
+    );
+
+    // A 130-character string ID serializes to 132 bytes — rejected with a
+    // JSON-RPC error that still echoes the caller's id.
+    let rejected_id = "b".repeat(130);
+    server
+        .send(json!({
+            "jsonrpc": "2.0",
+            "id": rejected_id,
+            "method": "tools/list"
+        }))
+        .await;
+    let response = server.read_frame_for_id(json!(rejected_id)).await;
+    assert!(
+        response["error"].is_object(),
+        "id over the maximum rejected: {response}"
+    );
+
+    // The server continues serving afterwards.
+    server
+        .send(json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}))
+        .await;
+    let normal_response = server.read_frame(2).await;
+    assert!(normal_response["result"]["tools"].is_array());
+    let exit = server.drain_and_exit().await;
+    assert_eq!(exit, 0, "server remains healthy");
 }
 
 #[tokio::test]

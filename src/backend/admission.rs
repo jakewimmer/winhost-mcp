@@ -1,13 +1,14 @@
 //! Operation admission control: global concurrency, per-target exclusivity,
-//! and shutdown rejection.
+//! shutdown rejection, and a sliding-window rate limit.
 //!
 //! The gate rejects explicitly rather than accumulating waiters. Admission is
 //! released when the operation guard drops, including on panic or early
 //! return, so no path can leak a slot.
 
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 
 use crate::config::TargetConfig;
 use crate::error::Error;
@@ -24,11 +25,37 @@ pub fn target_key(target: &TargetConfig) -> String {
     )
 }
 
+/// Whether one more admission fits in the sliding rate-limit window.
+///
+/// Prunes timestamps older than `window`, rejects once the window already
+/// holds `max_per_window` admissions, and records `now` only when the
+/// admission is allowed. Pure and clock-injected so tests drive synthetic
+/// instants without sleeping.
+fn admission_allowed_within_rate(
+    recent: &mut VecDeque<Instant>,
+    now: Instant,
+    max_per_window: usize,
+    window: Duration,
+) -> bool {
+    while recent
+        .front()
+        .is_some_and(|oldest| now.duration_since(*oldest) > window)
+    {
+        recent.pop_front();
+    }
+    if recent.len() >= max_per_window {
+        return false;
+    }
+    recent.push_back(now);
+    true
+}
+
 /// Admission and shutdown state shared by every operation.
 pub struct OperationGate {
     active: AtomicUsize,
     shutdown: AtomicBool,
     in_flight: Mutex<HashSet<String>>,
+    recent_admissions: Mutex<VecDeque<Instant>>,
 }
 
 impl Default for OperationGate {
@@ -43,6 +70,7 @@ impl OperationGate {
             active: AtomicUsize::new(0),
             shutdown: AtomicBool::new(false),
             in_flight: Mutex::new(HashSet::new()),
+            recent_admissions: Mutex::new(VecDeque::new()),
         }
     }
 
@@ -97,6 +125,21 @@ impl OperationGate {
                     limit: limits::MAX_ACTIVE_OPERATIONS,
                 });
             }
+            // Rate limit: the sliding window counts admissions that start,
+            // not operations that finish; a rejected admission records nothing.
+            {
+                let mut recent = self.recent_admissions.lock().unwrap();
+                if !admission_allowed_within_rate(
+                    &mut recent,
+                    Instant::now(),
+                    limits::MAX_OPERATIONS_PER_MINUTE,
+                    limits::OPERATION_RATE_WINDOW,
+                ) {
+                    return Err(Error::RateLimited {
+                        limit: limits::MAX_OPERATIONS_PER_MINUTE,
+                    });
+                }
+            }
             in_flight.insert(key.clone());
             self.active.fetch_add(1, Ordering::SeqCst);
         }
@@ -129,6 +172,64 @@ mod tests {
         drop(guard);
         // Slot and key released.
         assert!(gate.admit(&t).is_ok());
+    }
+
+    #[test]
+    fn rate_limit_rejects_admission_beyond_sixty_per_minute() {
+        let gate = OperationGate::new();
+        let t = target("rate.example.com");
+        for _ in 0..limits::MAX_OPERATIONS_PER_MINUTE {
+            gate.admit(&t)
+                .expect("admissions within the rate limit succeed");
+        }
+        let rejected = match gate.admit(&t) {
+            Err(error) => error,
+            Ok(_) => panic!("the admission beyond the window cap must be rejected"),
+        };
+        assert!(matches!(rejected, Error::RateLimited { .. }));
+        assert_eq!(rejected.kind(), crate::error::ErrorKind::Busy);
+    }
+
+    #[test]
+    fn rate_window_allows_sixty_then_rejects_until_instants_age_out() {
+        let start = Instant::now();
+        let mut recent = VecDeque::new();
+        for _ in 0..limits::MAX_OPERATIONS_PER_MINUTE {
+            assert!(admission_allowed_within_rate(
+                &mut recent,
+                start,
+                limits::MAX_OPERATIONS_PER_MINUTE,
+                limits::OPERATION_RATE_WINDOW
+            ));
+        }
+        assert!(!admission_allowed_within_rate(
+            &mut recent,
+            start,
+            limits::MAX_OPERATIONS_PER_MINUTE,
+            limits::OPERATION_RATE_WINDOW
+        ));
+        assert_eq!(
+            recent.len(),
+            limits::MAX_OPERATIONS_PER_MINUTE,
+            "a rejected admission records no timestamp"
+        );
+        // One second later the window is still full.
+        assert!(!admission_allowed_within_rate(
+            &mut recent,
+            start + Duration::from_secs(1),
+            limits::MAX_OPERATIONS_PER_MINUTE,
+            limits::OPERATION_RATE_WINDOW
+        ));
+        // Once the earliest admissions age past the window, admissions are
+        // allowed again.
+        let later = start + Duration::from_secs(61);
+        assert!(admission_allowed_within_rate(
+            &mut recent,
+            later,
+            limits::MAX_OPERATIONS_PER_MINUTE,
+            limits::OPERATION_RATE_WINDOW
+        ));
+        assert_eq!(recent.len(), 1);
     }
 
     #[test]
@@ -235,6 +336,10 @@ mod tests {
                     "the synchronized burst should fill every available operation slot"
                 );
                 assert!(active_operations <= limits::MAX_ACTIVE_OPERATIONS);
+                // The stress rounds intentionally exceed the per-minute
+                // admission rate; reset the rate window so each round still
+                // measures concurrency, not the rate limit.
+                gate.recent_admissions.lock().unwrap().clear();
             }
         });
     }
