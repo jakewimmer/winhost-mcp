@@ -42,8 +42,10 @@ psrp-rs = { version = "=5.1.1", default-features = false, features = ["kerberos"
 winrm-rs = { version = "=3.1.0", default-features = false, features = ["kerberos"] }
 
 [target.'cfg(windows)'.dependencies]
-psrp-rs = { version = "=5.1.1", default-features = false, features = ["serde"] }
-winrm-rs = { version = "=3.1.0", default-features = false }
+# Windows SSPI Kerberos is also gated behind the kerberos feature (cross-krb5
+# binds SSPI there); live Windows testing caught its omission.
+psrp-rs = { version = "=5.1.1", default-features = false, features = ["serde", "kerberos"] }
+winrm-rs = { version = "=3.1.0", default-features = false, features = ["kerberos"] }
 
 [dev-dependencies]
 rmcp = { version = "=3.17.0", features = ["client"] }
