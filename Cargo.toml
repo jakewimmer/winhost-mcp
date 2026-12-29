@@ -48,6 +48,7 @@ psrp-rs = { version = "=5.1.1", default-features = false, features = ["serde", "
 winrm-rs = { version = "=3.1.0", default-features = false, features = ["kerberos"] }
 
 [dev-dependencies]
+async-trait = "=0.1.89"
 rmcp = { version = "=3.17.0", features = ["client"] }
 tempfile = "=3.24.0"
 winhost-mcp = { path = ".", features = ["test-fake"] }
