@@ -24,8 +24,8 @@ use tokio_util::sync::CancellationToken;
 use winhost_mcp::backend::adapter::{ParamValue, PipelineKind, Transport};
 use winhost_mcp::backend::psrp::PsrpTransport;
 use winhost_mcp::backend::runtime::{OperationRunner, OperationSpec};
-use winhost_mcp::config::Transport as WireTransport;
 use winhost_mcp::config::TargetConfig;
+use winhost_mcp::config::Transport as WireTransport;
 use winhost_mcp::response::ExecutionState;
 use winhost_mcp::tools::diagnostics as diag;
 
@@ -89,7 +89,10 @@ fn summarize(verdict: &winhost_mcp::backend::runtime::RunVerdict) -> String {
         ),
         winhost_mcp::backend::runtime::RunVerdict::Stopped { cause, partial } => format!(
             "stopped cause={cause:?} partial_output={}",
-            partial.as_ref().map(|o| o.streams.output.len()).unwrap_or(0)
+            partial
+                .as_ref()
+                .map(|o| o.streams.output.len())
+                .unwrap_or(0)
         ),
         winhost_mcp::backend::runtime::RunVerdict::Uncertain { cause } => {
             format!("uncertain cause={cause:?}")
@@ -135,7 +138,9 @@ async fn live_kerberos_linux_identity() {
         "os caption present"
     );
     assert!(
-        object["powershell_version"].as_str().is_some_and(|s| !s.is_empty()),
+        object["powershell_version"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty()),
         "powershell version present"
     );
     println!(
@@ -241,11 +246,7 @@ async fn live_event_query_system_channel() {
 async fn live_diagnostic_catalog_representative() {
     let runner = runner();
     let cases: Vec<(&str, String, Vec<(String, ParamValue)>)> = vec![
-        (
-            "get_system_info",
-            diag::GET_SYSTEM_INFO.to_string(),
-            vec![],
-        ),
+        ("get_system_info", diag::GET_SYSTEM_INFO.to_string(), vec![]),
         (
             "list_services",
             diag::LIST_SERVICES.to_string(),
@@ -256,7 +257,11 @@ async fn live_diagnostic_catalog_representative() {
             diag::LIST_PROCESSES.to_string(),
             vec![("Limit".to_string(), ParamValue::Integer(10))],
         ),
-        ("get_disk_usage", diag::GET_DISK_USAGE.to_string(), vec![("Limit".to_string(), ParamValue::Integer(10))]),
+        (
+            "get_disk_usage",
+            diag::GET_DISK_USAGE.to_string(),
+            vec![("Limit".to_string(), ParamValue::Integer(10))],
+        ),
         (
             "get_network_adapters",
             diag::GET_NETWORK_ADAPTERS.to_string(),
@@ -284,7 +289,14 @@ async fn live_diagnostic_catalog_representative() {
     ];
     let mut unavailable: Vec<&str> = Vec::new();
     for (name, script, parameters) in cases {
-        let verdict = run_script(&runner, script, parameters, PipelineKind::Diagnostic, CONNECT_TIMEOUT).await;
+        let verdict = run_script(
+            &runner,
+            script,
+            parameters,
+            PipelineKind::Diagnostic,
+            CONNECT_TIMEOUT,
+        )
+        .await;
         match &verdict {
             winhost_mcp::backend::runtime::RunVerdict::Terminal(outcome)
                 if outcome.state == ExecutionState::Completed =>
@@ -339,15 +351,25 @@ async fn live_cancel_and_close() {
         .expect("cancellation completes well within 20s")
         .expect("task joins");
     let elapsed = started.elapsed();
-    println!("cancel verdict: {} in {}ms", summarize(&verdict), elapsed.as_millis());
+    println!(
+        "cancel verdict: {} in {}ms",
+        summarize(&verdict),
+        elapsed.as_millis()
+    );
     match verdict {
         winhost_mcp::backend::runtime::RunVerdict::Stopped { cause, .. } => {
-            assert_eq!(cause, winhost_mcp::backend::runtime::StopCause::ClientCancellation);
+            assert_eq!(
+                cause,
+                winhost_mcp::backend::runtime::StopCause::ClientCancellation
+            );
         }
         winhost_mcp::backend::runtime::RunVerdict::Uncertain { cause } => {
             // A stop that did not reach acknowledgement is reported honestly
             // as uncertain — also an acceptable live outcome for this test.
-            assert_eq!(cause, winhost_mcp::backend::runtime::StopCause::ClientCancellation);
+            assert_eq!(
+                cause,
+                winhost_mcp::backend::runtime::StopCause::ClientCancellation
+            );
         }
         other => panic!("expected stopped/uncertain, got: {}", summarize(&other)),
     }
@@ -468,11 +490,25 @@ async fn live_execution_cross_call_isolation() {
         other => panic!("isolation probe failed: {}", summarize(&other)),
     };
     assert_eq!(outcome.state, ExecutionState::Completed);
-    let probe = outcome.streams.output.first().cloned().expect("probe object");
-    assert_eq!(probe["var_present"], serde_json::json!(false), "variable leaked");
-    assert_eq!(probe["fn_present"], serde_json::json!(false), "function leaked");
+    let probe = outcome
+        .streams
+        .output
+        .first()
+        .cloned()
+        .expect("probe object");
+    assert_eq!(
+        probe["var_present"],
+        serde_json::json!(false),
+        "variable leaked"
+    );
+    assert_eq!(
+        probe["fn_present"],
+        serde_json::json!(false),
+        "function leaked"
+    );
     assert_ne!(
-        probe["location"], serde_json::json!("C:\\"),
+        probe["location"],
+        serde_json::json!("C:\\"),
         "location leaked from the first call"
     );
     assert_eq!(
