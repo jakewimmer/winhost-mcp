@@ -83,7 +83,7 @@ pub const DEFAULT_EVENT_COUNT: usize = 50;
 pub const MAX_EVENT_COUNT: usize = 500;
 
 /// Default event query look-back window when no explicit range is given.
-pub const DEFAULT_EVENT_WINDOW_HOURS: u64 = 24;
+pub const DEFAULT_EVENT_WINDOW_HOURS: u32 = 24;
 
 /// Maximum distinct counter paths accepted per get_performance_counters call.
 pub const MAX_COUNTER_PATHS: usize = 16;

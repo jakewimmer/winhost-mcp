@@ -1,263 +1,169 @@
 # winhost-mcp
 
-A focused Rust stdio MCP server for **Windows host diagnostics** with
-**explicitly enabled** arbitrary PowerShell execution. All Windows targets are
-reached with native PSRP over WinRM using **strict Kerberos** — no NTLM, no
-Negotiate fallback, no Basic, no CredSSP, and no local execution backend.
+`winhost-mcp` is a Rust stdio MCP server for running read-only diagnostics against Windows hosts over native PSRP/WinRM, with an explicit opt-in for arbitrary PowerShell execution. Everything goes over strict Kerberos (no NTLM, no Negotiate fallback, no Basic, no CredSSP, and no local execution backend).
 
-Supported executables: Linux x86_64 (GNU) and Windows x86_64 (MSVC).
+It ships as a single library crate with a thin stdio executable, targeting Linux x86_64 (GNU) and Windows x86_64 (MSVC).
 
-## Architecture
+## Fail-closed opt-ins
 
-One library crate with a thin stdio executable:
+By default, the server only runs built-in read-only diagnostics against hosts listed in your TOML inventory. Two independent flags open that up, and both default to `false`:
 
-- `src/backend/adapter.rs` — the external transport boundary (typed pipeline
-  requests, all seven PS output streams, retention budgets, terminal
-  outcomes).
-- `src/backend/psrp.rs` — the production transport: PSRP over WinRM via
-  [`psrp-rs`](https://crates.io/crates/psrp-rs) and
-  [`winrm-rs`](https://crates.io/crates/winrm-rs) with strict Kerberos.
-- `src/backend/admission.rs`, `src/backend/runtime.rs` — admission control
-  (max four operations globally, one per target), deadlines, stop/grace
-  draining, and quarantine of uncertain sessions.
-- `src/tools/` — fixed diagnostic scripts with typed parameter binding and
-  the gated execution tool.
-- `src/server.rs` — MCP tool wiring; `src/config.rs` — validated TOML
-  configuration; `src/response.rs` — the response envelope.
+| Capability | CLI flag | Environment variable | Default |
+| --- | --- | --- | --- |
+| Arbitrary PowerShell (`execute_powershell`) | `--allow-execution [BOOL]` | `WINHOST_MCP_ALLOW_EXECUTION` | `false` |
+| Dynamic FQDN targets outside the inventory | `--allow-unlisted-targets [BOOL]` | `WINHOST_MCP_ALLOW_UNLISTED_TARGETS` | `false` |
 
-Every tool result is a single JSON envelope carried identically as MCP
-structured content and text content: `version`, `target`, `request_id`,
-`execution_state` (`not_started`, `completed`, `failed`, `cancelled`,
-`unknown`), `complete`, `elapsed_ms`, `next_moves`, and exactly one of
-`result` or `error` (with a stable `code`: `invalid_input`, `auth_failed`,
-`target_unavailable`, `target_busy`, `deadline_exceeded`,
-`output_limit_exceeded`, `cancelled`, `remote_failed`, `outcome_unknown`).
+A few details worth knowing up front:
 
-## Security model
+- When `--allow-execution` is `false`, `execute_powershell` isn't even listed by `tools/list`. If a client tries to call it directly anyway, the server rejects the call with an error explaining that the opt-in is required.
+- The two flags are completely independent; turning on execution doesn't allow unlisted targets, and turning on unlisted targets doesn't enable execution.
+- Boolean parsing is strict: only `true` or `false` (case-insensitive) is accepted. Anything else is a startup error (exit code `2`).
+- CLI flags beat environment variables, including an explicit `--allow-execution false` overriding `WINHOST_MCP_ALLOW_EXECUTION=true`. Tool calls can't change either setting at runtime.
 
-### Strict Kerberos
+## Setup and configuration
 
-The transport is configured with `AuthMethod::Kerberos` only. The `Negotiate`
-variant is never used because it falls back to NTLMv2 when no ticket is
-available. Authentication failures fail closed; there is no fallback.
-
-- **Linux**: credentials come from the process ticket cache. The server never
-  runs `kinit`, never reads or asks for passwords, and never mutates
-  process-global Kerberos environment. You manage tickets externally, for
-  example `kinit user@REALM` in the same session that launches the server, or
-  a credential cache supplied by your desktop environment. Expired tickets
-  surface as `auth_failed` errors.
-- **Windows**: authentication uses SSPI with the process identity (domain
-  join). The process identity is whatever account launches the executable —
-  verify it during authorized testing rather than assuming it is privileged.
-
-### Message protection
-
-- **HTTP (5985)**: Kerberos message sealing is required
-  (`EncryptionMode::Always`). If sealing cannot be established, the operation
-  fails; the server never sends unprotected application traffic. The existing
-  fleet runs HTTP/5985 with this sealing.
-- **HTTPS (5986)**: TLS protects the channel. Certificates validate against
-  platform roots with hostname verification; there is no insecure-skip
-  option.
-- No proxy is configured or discovered from the environment, so inherited
-  proxy variables cannot route authenticated requests.
-
-### Host access scope
-
-The inventory and the two opt-ins constrain what **this server** will do;
-they do not constrain Windows permissions. The connecting account's rights
-are authoritative on the host.
-
-## Setup
-
-### Configuration file
-
-`--config PATH` (or `WINHOST_MCP_CONFIG`) points to a TOML file:
+Point the server at a TOML file with `--config PATH` (or `WINHOST_MCP_CONFIG`). If you omit both, it starts with an empty inline config; nothing is reachable until you add targets or turn on `--allow-unlisted-targets`, though `list_targets` still works and reports the active settings.
 
 ```toml
-# Optional default endpoint settings for targets and dynamic FQDN targets.
+# Optional default endpoint settings (used by targets that omit them and by
+# dynamic FQDN targets when --allow-unlisted-targets is enabled).
 [defaults]
-transport = "http"   # http | https
-port = 5985          # defaults: 5985 for http, 5986 for https
+transport = "http"   # "http" or "https"
+port = 5985          # defaults to 5985 for http, 5986 for https
 
-# Optional shared limits (seconds).
+# Optional operation deadlines in seconds (1 to 300).
 [limits]
 diagnostic_deadline_secs = 30   # default 30, max 300
 execution_deadline_secs = 60    # default 60, max 300
 
-[targets.fleet-dc]
-host = "fleet-dc.corp.example.com"   # canonical FQDN; normalized
-# transport = "http"                  # optional; defaults from [defaults]
-# port = 5985                         # optional
-# endpoint = "/wsman"                 # fixed by the remoting library
+[targets.dc01]
+host = "dc01.corp.example.com"   # canonical FQDN; normalized to lowercase
+# transport = "http"             # optional; inherits [defaults]
+# port = 5985                    # optional; defaults to 5985 (http) or 5986 (https)
+# endpoint = "/wsman"            # optional; must be "/wsman"
 
-[targets.build-w10]
-host = "build-w10.corp.example.com"
+[targets.build01]
+host = "build01.corp.example.com"
 transport = "https"
 port = 5986
 ```
 
-Rules enforced at startup (before stdio opens or any connection happens):
+All configuration is validated before stdio opens or any network connection happens. Bad config exits immediately with code `2`:
 
-- Targets are alias → canonical FQDN plus HTTP/HTTPS, port, endpoint.
-- Collisions are rejected: two aliases with one host, an alias equal to
-  another entry's host, and a host equal to an existing alias.
-- Empty inventory is allowed: the server starts and explains configuration,
-  but no target is reachable until you add one or enable unlisted targets.
-- Malformed booleans, deadlines outside 1–300 seconds, unknown fields, and
-  non-FQDN hosts are startup errors (exit code 2).
-- The WSMan endpoint is fixed at `/wsman` by the remoting library; entries
-  with other endpoints are rejected rather than silently substituted.
+- Every target host must be a bare canonical FQDN (at least two labels, max 253 characters). Schemes, ports, paths, credentials, single-label names, and IP literals are rejected.
+- Target collisions are rejected: two aliases pointing at the same host, an alias matching another target's host, or a host matching an existing alias.
+- Unknown TOML fields, port `0`, malformed booleans, and deadlines outside `1` to `300` seconds are rejected.
+- The underlying remoting library fixes the WSMan path to `/wsman` and does not support custom PowerShell endpoint resource URIs; configuring a different `endpoint` or a `power_shell_endpoint` fails explicitly instead of being silently ignored.
 
-### Independent opt-ins
+### Running the server
 
-| Setting | CLI | Environment | Default |
-| --- | --- | --- | --- |
-| Arbitrary PowerShell execution | `--allow-execution [BOOL]` | `WINHOST_MCP_ALLOW_EXECUTION` | false |
-| Unlisted (dynamic FQDN) targets | `--allow-unlisted-targets [BOOL]` | `WINHOST_MCP_ALLOW_UNLISTED_TARGETS` | false |
-
-Only `true`/`false` (case-insensitive) are accepted; anything else is a
-startup error. An explicit CLI `false` overrides an environment `true`. Tool
-calls cannot change either setting. The two flags are independent: enabling
-execution does not enable unlisted targets and vice versa.
-
-### Running
+On Linux, you handle Kerberos tickets outside the server (for example, `kinit` in the same session or a desktop credential cache):
 
 ```bash
-# Diagnostics only, inventory targets only:
-kinit admin@CORP.EXAMPLE.COM   # you manage tickets; the server never does
+# Read-only diagnostics against configured inventory targets only:
+kinit admin@CORP.EXAMPLE.COM
 winhost-mcp --config /etc/winhost-mcp/targets.toml
 
-# With arbitrary execution and dynamic FQDN targets (deliberate choices):
-winhost-mcp --config targets.toml --allow-execution --allow-unlisted-targets
+# With arbitrary execution and dynamic FQDN targets enabled:
+winhost-mcp --config /etc/winhost-mcp/targets.toml --allow-execution --allow-unlisted-targets
 ```
 
-On Windows (including from WSL), launch the native executable the same way;
-tickets come from SSPI and the domain join.
+On Windows (including launching the Windows binary from WSL), run it the same way; SSPI picks up the launching process's domain identity. Side note: verify which account is actually launching the executable before assuming it has (or doesn't have) elevated rights on the target.
+
+## Authentication, transport protection, and access boundaries
+
+The transport (`psrp-rs` over `winrm-rs`) is pinned to `AuthMethod::Kerberos`. `Negotiate` is intentionally never used because it falls back to NTLMv2 when no Kerberos ticket is available. If authentication fails or a ticket expires, the operation fails closed with `auth_failed`.
+
+- **Linux credentials:** read from the process ticket cache. The server never invokes `kinit`, never reads or prompts for passwords, and never mutates process-global Kerberos environment variables.
+- **Windows credentials:** handled via SSPI using the process identity.
+- **HTTP (5985):** requires Kerberos message sealing (`EncryptionMode::Always`). If sealing can't be negotiated, the call fails; unprotected application traffic is never sent.
+- **HTTPS (5986):** relies on TLS (`EncryptionMode::Auto`) with platform root certificate validation and hostname checks (`accept_invalid_certs = false`; there is no skip-verification flag).
+- **Proxies:** disabled (`proxy = None`), and environment proxy variables aren't read, so inherited proxy settings can't redirect authenticated WinRM traffic.
+
+Keep the boundary straight: the inventory file and the two opt-in flags only constrain what *this server* will send. They don't restrict what Windows lets the connecting account do. Remote ACLs (and any JEA endpoint restrictions) are authoritative on the target host.
 
 ## Tools
 
-Discovery:
+### Discovery
 
-- `list_targets` — configured aliases and nonsecret connection metadata; no
-  host connectivity required.
-- `get_target_info` — connection settings plus observed hostname, OS and
-  PowerShell versions and edition.
+- `list_targets`: returns configured aliases, nonsecret connection metadata (`host`, `transport`, `port`, `endpoint`), and the current `allow_unlisted_targets` / `allow_execution` settings. Runs locally with no host connectivity.
+- `get_target_info`: connects to the target over strict Kerberos and returns connection settings plus observed hostname, OS version, and PowerShell version/edition. It doesn't preflight individual diagnostic cmdlets; missing cmdlets or JEA restrictions surface as per-tool errors.
 
-Diagnostics (all read-only; module-qualified cmdlets; typed parameters bound
-target-side; user input never becomes script text):
+### Read-only diagnostics
 
-- `get_system_info` — OS caption/version/build, hostname, boot time (UTC),
-  memory in explicit byte units, PowerShell version.
-- `list_event_logs` — channel metadata (bounded).
-- `query_event_logs` — one channel, optional provider/IDs/severity, explicit
-  UTC start/end (RFC 3339), default 50 / max 500 events, newest first. There
-  is no historical lookback cap when you supply start/end; deadlines and byte
-  budgets still apply. No-match and inaccessible-channel conditions are
-  distinguished through the error stream.
-- `list_services` — name/display/status with exact-name and status filters.
-- `list_processes` — PID/name, CPU duration, working set bytes; command
-  lines and environment are not included.
-- `get_disk_usage` — volume/filesystem, health, size/free bytes; unsupported
-  fields are `null`, never zero.
-- `get_network_adapters` — interface identity, status, link speed (bits/s),
-  MAC.
-- `get_network_connections` — endpoints, state, owning PID; state/PID
-  filters.
-- `get_installed_updates` — hotfix ID/description/install date. This is not
-  complete update history or patch-compliance evidence.
-- `get_scheduled_tasks` — path/name/state/principal; executable arguments
-  and task XML omitted by default.
-- `get_driver_info` — signed PnP drivers: device, vendor/version/date,
-  signature status.
-- `get_firewall_rules` — rule names, enabled/direction/action/profile. Rule
-  listing is not a full effective-policy analysis.
-- `get_performance_counters` — bounded paths (max 16), 1–10 samples at 1–10 s
-  intervals within the deadline; localized or unavailable counters produce
-  explanatory errors, never fabricated values.
+All 13 diagnostic tools run fixed, module-qualified PowerShell scripts with typed parameters bound on the target side; caller input is never interpolated into script text.
 
-List tools default to 100 items and cap at 500. If a target holds more
-matching records than the requested limit, the server returns an explicit
-`output_limit_exceeded` error (with a bounded +1 probe) rather than a
-partial list or invented pagination — narrow the filter and retry.
+- `get_system_info`: hostname, OS caption/version/build, architecture, last boot time (UTC), total/free physical memory in bytes, and PowerShell version.
+- `list_event_logs`: event log channels with record counts and last write time.
+- `query_event_logs`: queries a single channel (newest first) with optional provider, event IDs, severity, and RFC 3339 UTC `start_utc`/`end_utc` bounds. Defaults to the last 24 hours and 50 events when you pass no timestamps; explicit timestamps honor any history the target retains (no lookback cap), with deadlines and output budgets still applying. Empty results and inaccessible channels are distinguished through the error stream.
+- `list_services`: service name, display name, and status, with optional exact-name and status filters. Never starts or stops services.
+- `list_processes`: PID, name, CPU duration (seconds), and working set (bytes), with optional name and PID filters. Command lines and environment variables aren't included.
+- `get_disk_usage`: drive letter, filesystem, label, health, and size/free bytes. Unsupported or absent fields come back as `null`, never `0`.
+- `get_network_adapters`: interface name, index, description, status, link speed (bits/s), and MAC address.
+- `get_network_connections`: TCP local/remote endpoints, state, and owning PID, with optional state and PID filters.
+- `get_installed_updates`: quick-fix engineering updates via `Get-HotFix` (ID, description, install date, installing account). That's useful for quick triage, not complete update history or patch-compliance proof.
+- `get_scheduled_tasks`: task path, name, state, and principal. Executable arguments and task XML are omitted by default.
+- `get_driver_info`: signed PnP drivers (device name, manufacturer, version, date, signature status, provider).
+- `get_firewall_rules`: rule name, display name, enabled state, direction, action, and profiles. Listing rules is not a full effective-policy analysis.
+- `get_performance_counters`: samples up to 16 counter paths for 1-10 samples at 1-10 second intervals within the operation deadline. Localized or unavailable counters return explanatory errors instead of fabricated numbers.
 
-### Arbitrary execution (opt-in)
+List diagnostics default to `100` items and cap at `500`; `query_event_logs` defaults to `50` events over the last 24 hours (any explicit UTC start/end range is honored with no historical lookback cap). Rather than silently truncating or inventing pagination, the server probes `+1` item; if the target has more matching records than the requested limit, you get an explicit `output_limit_exceeded` error so you can narrow your filter and retry.
 
-`execute_powershell` — target, script, optional bounded timeout.
+### Arbitrary PowerShell execution (opt-in)
 
-- Absent from tool listing by default; direct calls are denied with guidance
-  until the server is restarted with the opt-in.
-- Runs **noninteractively**: host prompts fail explicitly instead of hanging
-  for input.
-- Each call runs in a **fresh runspace that is discarded afterwards**:
-  variables, functions, and location never persist across calls, and
-  execution never reuses diagnostic runspaces (so a script cannot replace
-  cmdlets used by later diagnostics). This isolates calls from each other;
-  **it is not a sandbox**.
-- Returns bounded structured output plus distinct `error`, `warning`,
-  `verbose`, `debug`, `information`, and `progress` streams and the terminal
-  execution state. Nonterminating PowerShell errors are visible and yield an
-  error result even when the pipeline reports completed.
-- **Risks you accept by enabling it**: the script can change the host,
-  contact other hosts (second hop), expose secrets, and spawn child processes
-  that survive the call. There is **no replay and no rollback**. A pipeline's
-  terminal state does not prove spawned descendants stopped, and inventory
-  restrictions do not constrain destinations a script can contact.
-- **No universal secret redaction**: if you ask the tool to print a secret,
-  it will be returned to you in the response. The server does not scan your
-  requested command output for sensitive data.
-- **Windows ACLs**: access follows the connecting account; JEA endpoints may
-  expose a reduced cmdlet set, in which case tools surface capability errors
-  instead of claiming broad cmdlet support.
+When started with `--allow-execution`, the server exposes `execute_powershell` (taking `target`, `script` up to 64 KiB, and an optional `timeout_secs` capped by the configured execution deadline).
 
-## Limits and lifecycle
+- **Noninteractive:** host prompts fail explicitly rather than hanging indefinitely.
+- **Fresh runspace per call:** each invocation opens a fresh single-runspace `RunspacePool` and closes it when done. Variables, functions, and working directory don't carry over between calls, and a script can't redefine cmdlets for later diagnostics. That isolates calls from each other; it is **not** a sandbox.
+- **Full stream visibility:** returns bounded output along with `error`, `warning`, `verbose`, `debug`, `information`, and `progress` streams plus the observed terminal state. Nonterminating PowerShell errors are preserved and produce an error result even if the pipeline itself finishes.
+- **Risks you accept by turning it on:** scripts can modify the host, reach other hosts (second hop), return secrets, and spawn child processes that outlive the pipeline. There is no replay and no rollback; a completed or cancelled pipeline doesn't guarantee child processes exited, and the TOML inventory doesn't constrain where a script can connect.
+- **No universal secret redaction:** if a script prints a secret, it comes back in the tool response. The server doesn't try to scrub requested command output.
 
-- Max 4 active operations globally, 1 per target; further requests are
-  rejected with `target_busy` / admission errors (no unbounded waiting).
-- Idle diagnostic pools expire after 60 seconds; at most 8 cached pools; no
-  cross-target or cross-endpoint reuse.
-- Default deadlines: 30 s diagnostics, 60 s execution; operator-configurable
-  up to 300 s; 5 s stop/cleanup grace.
-- Retention budgets (application/decoder limits, not hard process-memory
-  guarantees): 4 MiB per decoded message, 16 MiB cumulative per pipeline,
-  64 KiB per string, 1000 records, nesting depth 32, 64 KiB script size, and
-  the serialized tool-result envelope (structured + text content, including
-  escaping) is bounded to 1 MiB; protocol error frames for rejected oversized
-  request ids echo the client's own id, which can exceed the tool-result budget
-  by protocol design. Budget overruns produce explicit incomplete-output errors;
-  a partial collection is never presented as complete.
-- On client cancellation, deadline, overflow, or shutdown, the server
-  requests a pipeline stop, drains to terminal acknowledgement within the
-  grace period, then closes; if the acknowledgement never arrives the
-  target's sessions are quarantined and the outcome is reported as
-  `unknown`. Cancellation or transport loss after dispatch may still have
-  side effects on the host; there are no automatic retries.
-- On shutdown, admission is rejected and active work is stopped with bounded
-  grace. Exit codes: `0` normal verified local cleanup, `1` runtime failure
-  or locally uncertain cleanup, `2` startup errors. **"Verified local
-  cleanup" means the local invocation finished and the cached client state
-  was released or evicted; it does not confirm remote shell or pool
-  teardown. A pool-close error or timeout quarantines the cached client but
-  can leave remote resources unverified even when the pipeline's observed
-  outcome is known. Forced termination (SIGKILL, crash, OS teardown) cannot
-  guarantee remote cleanup and may leave remote pipelines running; the
-  server cannot report their fate.**
+## Response format, errors, and limits
 
-## Logging
+Every tool call returns a single JSON envelope (`version: 1`) delivered identically in MCP structured content and text content. Fields: `version`, `target`, `request_id`, `execution_state`, `complete`, `elapsed_ms`, `next_moves` (static, state-derived hints; never derived from remote output), and exactly one of `result` or `error`.
 
-Stderr logging is restricted to application-owned payload-free events:
-operation name, safe configured alias or request id, duration, status. No
-scripts, event bodies, credentials, raw library errors, protocol frames, or
-unrestricted target text are logged, and `RUST_LOG` cannot enable dependency
-crates' events (their trace output can carry payloads). stdout carries only
-MCP protocol frames.
+- **Execution states:** `not_started`, `completed`, `failed`, `cancelled`, `unknown`.
+- **Stable error codes:** `invalid_input`, `auth_failed`, `target_unavailable`, `target_busy`, `deadline_exceeded`, `output_limit_exceeded`, `cancelled`, `remote_failed`, `outcome_unknown`.
+
+Operational bounds are enforced in `src/limits.rs` (these are application and decoder retention budgets, not hard OS process-memory guarantees):
+
+- **Concurrency:** max `4` active operations globally and `1` per target. Extra requests fail immediately with `target_busy` instead of queueing indefinitely.
+- **Client caching:** up to `8` cached `WinrmClient` entries, expiring after `60` seconds idle, keyed by canonical target connection identity (no cross-target or cross-endpoint reuse). Each operation still opens and closes its own single-runspace `RunspacePool`.
+- **Deadlines:** default `30s` for diagnostics and `60s` for execution (configurable up to `300s`); `5s` grace period for stop draining and pool close.
+- **Payload budgets:** `4 MiB` per decoded WSMan/PSRP message, `16 MiB` cumulative per pipeline, `64 KiB` per decoded string, `1,000` retained records across all streams, JSON nesting depth `32`, `64 KiB` script size, and `1 MiB` for the serialized MCP tool-result envelope (both structured and text content, including escaping).
+- **Request IDs:** JSON-RPC request IDs are capped at `128` bytes serialized. Note that when an oversized ID is rejected, the protocol error frame still echoes the caller's ID by JSON-RPC/MCP design, so that rejected frame can exceed the normal response budget.
+- **No silent truncation:** hitting a retention or serialization budget returns an incomplete-output error (`output_limit_exceeded`); partial output is never marked `complete: true`.
+
+## Cancellation, shutdown, and exit codes
+
+When a client cancels a request, a deadline expires, a budget overflows, or the server begins shutting down, the runner requests a pipeline stop and drains for up to `5` seconds waiting for terminal acknowledgement. If acknowledgement doesn't arrive within that grace period (or the transport task fails during drain), the server evicts/quarantines the cached client for that target and reports `execution_state: "unknown"` (`outcome_unknown`). There are no automatic retries; once a call is dispatched, cancellation or transport loss doesn't guarantee the remote host saw no side effects.
+
+On stdio EOF, the server stops admitting new work, signals active operations to stop, waits through bounded grace, and closes cached client state. Exit codes:
+
+- `0`: normal shutdown with locally verified cleanup.
+- `1`: runtime failure or locally uncertain shutdown cleanup.
+- `2`: startup or configuration error (before serving).
+
+To be clear about what "locally verified cleanup" actually means: it means the local invocation finished and cached client state was released or evicted; it does **not** prove remote shell or runspace teardown succeeded. A pool-close error or timeout quarantines the cached client without changing an already-observed pipeline outcome, and forced termination (`SIGKILL`, crash, OS teardown) can leave remote pipelines running with no way for the server to report their fate.
+
+## Logging and codebase layout
+
+Stdout carries only MCP protocol frames. Stderr gets payload-free application events (`tool`, safe `target` alias or `"unlisted"`, `request_id`, `duration_ms`, and `status`). Scripts, event bodies, credentials, raw library errors, and protocol frames are never logged. `RUST_LOG` only accepts `off` or a bare tracing level (defaulting to `info`) for `winhost_mcp` itself; per-target directives are ignored so dependency crates can't emit payload-bearing trace output.
+
+Layout of the crate (Rust edition 2024, MSRV `1.100`):
+
+- `src/main.rs`: CLI argument parsing, config loading, tracing setup, and process exit mapping.
+- `src/config.rs`: TOML parsing, FQDN canonicalization, collision checks, and flag precedence.
+- `src/limits.rs`: fixed operational ceilings, defaults, and exit codes.
+- `src/server.rs`: MCP tool definitions, request-ID validation, cancellation plumbing, and stdio serving.
+- `src/tools/`: fixed read-only diagnostic scripts (`diagnostics.rs`) and the gated execution path.
+- `src/backend/`: transport boundary (`adapter.rs`), strict-Kerberos PSRP transport (`psrp.rs`), admission gate (`admission.rs`), and deadline/cancellation/quarantine lifecycle (`runtime.rs`).
+- `src/response.rs`, `src/error.rs`, `src/logging.rs`: response envelope, payload-free error model, and stderr tracing filter.
 
 ## Development
 
-See [CONTRIBUTING.md](CONTRIBUTING.md) for build dependencies, test
-organization (synthetic vs live), and verification commands. Live tests are
-opt-in and never run by default; default tests never contact domain hosts.
+See [CONTRIBUTING.md](CONTRIBUTING.md) for build prerequisites, test layout, and verification commands. The default test suite is entirely synthetic and never contacts domain hosts; live interoperability tests are opt-in.
 
 ## License
 

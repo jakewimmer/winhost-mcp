@@ -438,28 +438,46 @@ impl<T: Transport> WinHostServer<T> {
         Parameters(params): Parameters<QueryEventLogsParams>,
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResult, McpError> {
-        let max_events = diag::list_limit("max_events", params.max_events)
+        let max_events = diag::event_limit("max_events", params.max_events)
             .map_err(|e| invalid_parameter_with_moves(&e))?;
-        let start = params
-            .start_utc
-            .as_deref()
-            .map(|raw| parse_utc_timestamp("start_utc", raw))
-            .transpose()
-            .map_err(|e| invalid_parameter_with_moves(&e))?;
-        let end = params
-            .end_utc
-            .as_deref()
-            .map(|raw| parse_utc_timestamp("end_utc", raw))
-            .transpose()
-            .map_err(|e| invalid_parameter_with_moves(&e))?;
-        if let (Some(start), Some(end)) = (start, end)
-            && start > end
-        {
-            return Err(invalid_parameter_with_moves(&Error::InvalidParameter {
-                name: "start_utc",
-                reason: "must not be after end_utc".into(),
-            }));
-        }
+        let (start, end) = match (params.start_utc.as_deref(), params.end_utc.as_deref()) {
+            // Explicit range: any history the target retains (no lookback cap).
+            (Some(raw_start), Some(raw_end)) => {
+                let start = parse_utc_timestamp("start_utc", raw_start)
+                    .map_err(|e| invalid_parameter_with_moves(&e))?;
+                let end = parse_utc_timestamp("end_utc", raw_end)
+                    .map_err(|e| invalid_parameter_with_moves(&e))?;
+                if start > end {
+                    return Err(invalid_parameter_with_moves(&Error::InvalidParameter {
+                        name: "start_utc",
+                        reason: "must not be after end_utc".into(),
+                    }));
+                }
+                (Some(start), Some(end))
+            }
+            // One explicit bound: honored as given (open-ended on the other side).
+            (Some(raw_start), None) => (
+                Some(
+                    parse_utc_timestamp("start_utc", raw_start)
+                        .map_err(|e| invalid_parameter_with_moves(&e))?,
+                ),
+                None,
+            ),
+            (None, Some(raw_end)) => (
+                None,
+                Some(
+                    parse_utc_timestamp("end_utc", raw_end)
+                        .map_err(|e| invalid_parameter_with_moves(&e))?,
+                ),
+            ),
+            // Default window: the last 24 hours.
+            (None, None) => {
+                let end = chrono::Utc::now();
+                let start = end
+                    - chrono::Duration::hours(i64::from(crate::limits::DEFAULT_EVENT_WINDOW_HOURS));
+                (Some(start), Some(end))
+            }
+        };
         let channel = params.channel.trim().to_string();
         if channel.is_empty() {
             return Err(invalid_parameter_with_moves(&Error::InvalidParameter {

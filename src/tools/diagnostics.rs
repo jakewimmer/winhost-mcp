@@ -316,6 +316,24 @@ pub fn list_limit(name: &'static str, requested: Option<u32>) -> Result<u32, Err
     Ok(limit)
 }
 
+/// Validate the event-query record count (1..=500, default 50).
+pub fn event_limit(name: &'static str, requested: Option<u32>) -> Result<u32, Error> {
+    let limit = requested.unwrap_or(crate::limits::DEFAULT_EVENT_COUNT as u32);
+    if limit == 0 {
+        return Err(Error::InvalidParameter {
+            name,
+            reason: "must be at least 1".into(),
+        });
+    }
+    if limit as usize > crate::limits::MAX_EVENT_COUNT {
+        return Err(Error::InvalidParameter {
+            name,
+            reason: format!("must not exceed {}", crate::limits::MAX_EVENT_COUNT),
+        });
+    }
+    Ok(limit)
+}
+
 /// Valid service status values (System.ServiceProcess.ServiceControllerStatus).
 pub const SERVICE_STATUSES: [&str; 7] = [
     "Running",
@@ -499,6 +517,15 @@ mod tests {
         assert_eq!(list_limit("limit", Some(500)).unwrap(), 500);
         assert!(list_limit("limit", Some(501)).is_err());
         assert!(list_limit("limit", Some(0)).is_err());
+    }
+
+    #[test]
+    fn event_limit_bounds_default_50() {
+        // Plan contract: event queries default to 50 records (max 500).
+        assert_eq!(event_limit("max_events", None).unwrap(), 50);
+        assert_eq!(event_limit("max_events", Some(500)).unwrap(), 500);
+        assert!(event_limit("max_events", Some(501)).is_err());
+        assert!(event_limit("max_events", Some(0)).is_err());
     }
 
     #[test]
