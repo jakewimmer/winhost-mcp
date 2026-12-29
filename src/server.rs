@@ -410,7 +410,7 @@ impl<T: Transport> WinHostServer<T> {
     }
 
     #[tool(
-        description = "Get configuration and observed identity for one target: connection settings, observed hostname, OS and PowerShell versions, and edition. Contacts the target with strict Kerberos. Capability availability for individual diagnostics is not preflighted; unavailable cmdlets surface as actionable per-tool errors.",
+        description = "Get configuration and observed identity for one target: connection settings, observed hostname, OS and PowerShell versions, and edition. Contacts the target with strict Kerberos. Capability availability for individual diagnostics is not preflighted; unavailable cmdlets surface as actionable per-tool errors. Output records carry: observed_hostname, dns_hostname, os_caption, os_version, os_build, architecture, powershell_version, powershell_edition.",
         annotations(
             read_only_hint = true,
             destructive_hint = false,
@@ -434,7 +434,7 @@ impl<T: Transport> WinHostServer<T> {
     }
 
     #[tool(
-        description = "System identity and resource summary: hostname, OS caption/version/build, architecture, last boot time (UTC), total and free physical memory in bytes, and PowerShell version.",
+        description = "System identity and resource summary: hostname, OS caption/version/build, architecture, last boot time (UTC), total and free physical memory in bytes, and PowerShell version. Output records carry: hostname, os_caption, os_version, os_build, architecture, last_boot_utc, total_memory_bytes, free_memory_bytes, powershell_version.",
         annotations(
             read_only_hint = true,
             destructive_hint = false,
@@ -458,7 +458,7 @@ impl<T: Transport> WinHostServer<T> {
     }
 
     #[tool(
-        description = "List event log channels with record counts and last write time. Bounded; more channels than the limit produce an explicit incomplete-output error rather than partial results.",
+        description = "List event log channels with record counts and last write time. Bounded; more channels than the limit produce an explicit incomplete-output error rather than partial results. Output records carry: log_name, record_count, is_enabled, last_write_utc.",
         annotations(
             read_only_hint = true,
             destructive_hint = false,
@@ -489,7 +489,7 @@ impl<T: Transport> WinHostServer<T> {
     }
 
     #[tool(
-        description = "Query one event channel with optional provider, IDs, severity, and an explicit UTC start/end range (RFC 3339). No historical lookback cap: any range retained by the target may be queried; deadlines and output budgets still apply. Newest first. Distinguishes no matches from inaccessible channels through the error stream.",
+        description = "Query one event channel with optional provider, IDs, severity, and an explicit UTC start/end range (RFC 3339). No historical lookback cap: any range retained by the target may be queried; deadlines and output budgets still apply. Newest first. Distinguishes no matches from inaccessible channels through the error stream. Output records carry: time_utc, id, provider, level, machine, message.",
         annotations(
             read_only_hint = true,
             destructive_hint = false,
@@ -606,7 +606,7 @@ impl<T: Transport> WinHostServer<T> {
     }
 
     #[tool(
-        description = "List services with name, display name, and status; optional exact name and status filters. Read-only: never starts or stops services.",
+        description = "List services with name, display name, and status; optional exact name and status filters. Read-only: never starts or stops services. Output records carry: name, display_name, status.",
         annotations(
             read_only_hint = true,
             destructive_hint = false,
@@ -642,7 +642,7 @@ impl<T: Transport> WinHostServer<T> {
     }
 
     #[tool(
-        description = "List processes with PID, name, CPU duration in seconds, and working set in bytes; optional name and PID filters plus server-side ranking (sort_by: pid, name, cpu, memory; order: asc/desc — cpu and memory default to descending, identity keys to ascending). Top-N queries like 'top 5 by CPU' are a single call: sort_by=cpu with limit=5. Command lines and environment are not included.",
+        description = "List processes with PID, name, CPU duration in seconds, and working set in bytes; optional name and PID filters plus server-side ranking (sort_by: pid, name, cpu, memory; order: asc/desc — cpu and memory default to descending, identity keys to ascending). Top-N queries like 'top 5 by CPU' are a single call: sort_by=cpu with limit=5. Command lines and environment are not included. Output records carry: process_id, name, cpu_seconds, working_set_bytes.",
         annotations(
             read_only_hint = true,
             destructive_hint = false,
@@ -697,7 +697,7 @@ impl<T: Transport> WinHostServer<T> {
     }
 
     #[tool(
-        description = "Volume and filesystem usage: drive letter, filesystem, label, health, and size/free bytes. Unsupported or absent fields are reported as null, never zero.",
+        description = "Volume and filesystem usage: drive letter, filesystem, label, health, and size/free bytes. Unsupported or absent fields are reported as null, never zero. Output records carry: drive_letter, filesystem, label, health, size_bytes, free_bytes.",
         annotations(
             read_only_hint = true,
             destructive_hint = false,
@@ -728,7 +728,7 @@ impl<T: Transport> WinHostServer<T> {
     }
 
     #[tool(
-        description = "Network adapters: name, interface index and description, status, link speed in bits per second, and MAC address.",
+        description = "Network adapters: name, interface index and description, status, link speed in bits per second, and MAC address. Output records carry: name, interface_index, interface_description, status, link_speed_bits_per_second, mac_address.",
         annotations(
             read_only_hint = true,
             destructive_hint = false,
@@ -760,7 +760,7 @@ impl<T: Transport> WinHostServer<T> {
     }
 
     #[tool(
-        description = "TCP connections: local/remote endpoints, state, and owning PID; optional state and PID filters.",
+        description = "TCP connections: local/remote endpoints, state, and owning PID; optional state and PID filters. Output records carry: local_address, local_port, remote_address, remote_port, state, owning_pid.",
         annotations(
             read_only_hint = true,
             destructive_hint = false,
@@ -799,7 +799,7 @@ impl<T: Transport> WinHostServer<T> {
     }
 
     #[tool(
-        description = "Installed quick-fix engineering updates (Get-HotFix): hotfix ID, description, install date, and installing account. This is not complete update history or patch-compliance evidence.",
+        description = "Installed quick-fix engineering updates (Get-HotFix): hotfix ID, description, install date, and installing account. This is not complete update history or patch-compliance evidence. Output records carry: hotfix_id, description, installed_on_utc, installed_by.",
         annotations(
             read_only_hint = true,
             destructive_hint = false,
@@ -831,7 +831,7 @@ impl<T: Transport> WinHostServer<T> {
     }
 
     #[tool(
-        description = "Scheduled tasks: task path, name, state, and principal. Executable arguments and task XML are omitted by default.",
+        description = "Scheduled tasks: task path, name, state, and principal. Executable arguments and task XML are omitted by default. Output records carry: task_path, task_name, state, principal.",
         annotations(
             read_only_hint = true,
             destructive_hint = false,
@@ -863,7 +863,7 @@ impl<T: Transport> WinHostServer<T> {
     }
 
     #[tool(
-        description = "Signed PnP drivers: device name, manufacturer, driver version and date, signature status, and provider. The catalog is large; use the limit and filters wisely.",
+        description = "Signed PnP drivers: device name, manufacturer, driver version and date, signature status, and provider. The catalog is large; use the limit and filters wisely. Output records carry: device_name, manufacturer, driver_version, driver_date_utc, is_signed, driver_provider.",
         annotations(
             read_only_hint = true,
             destructive_hint = false,
@@ -894,7 +894,7 @@ impl<T: Transport> WinHostServer<T> {
     }
 
     #[tool(
-        description = "Firewall rules: name, display name, enabled, direction, action, and profiles. Rule listing is not a full effective-policy analysis.",
+        description = "Firewall rules: name, display name, enabled, direction, action, and profiles. Rule listing is not a full effective-policy analysis. Output records carry: name, display_name, enabled, direction, action, profile.",
         annotations(
             read_only_hint = true,
             destructive_hint = false,
@@ -926,7 +926,7 @@ impl<T: Transport> WinHostServer<T> {
     }
 
     #[tool(
-        description = "Sample performance counter paths (max 16) with 1-10 samples at 1-10 second intervals, within the operation deadline. Localized or unavailable counters surface as errors explaining the condition rather than fabricated values.",
+        description = "Sample performance counter paths (max 16) with 1-10 samples at 1-10 second intervals, within the operation deadline. Localized or unavailable counters surface as errors explaining the condition rather than fabricated values. Output records carry: path, cooked_value, status, timestamp_utc.",
         annotations(
             read_only_hint = true,
             destructive_hint = false,
@@ -1201,6 +1201,39 @@ pub async fn serve_with_transport<T: Transport>(
 #[cfg(test)]
 mod shutdown_tests {
     use super::shutdown_exit_code;
+
+    #[test]
+    fn tool_descriptions_document_projected_fields() {
+        use crate::config::Config;
+        use crate::server::WinHostServer;
+        use std::sync::Arc as StdArc;
+        // Every diagnostic tool's description must name its projected output
+        // fields so clients can prepare filters before calling. This is the
+        // plan's documentation_contract test: descriptions and the scripts'
+        // projections stay in sync through PROJECTED_FIELDS.
+        let server = WinHostServer::new(
+            Config::from_file_body("t", "").unwrap(),
+            StdArc::new(crate::backend::fake::FakeTransport::new()),
+        );
+        for (tool, fields) in crate::tools::diagnostics::PROJECTED_FIELDS {
+            let route = server
+                .tool_router
+                .map
+                .get(*tool)
+                .unwrap_or_else(|| panic!("tool {tool} missing from router"));
+            let description = route
+                .attr
+                .description
+                .as_deref()
+                .unwrap_or_else(|| panic!("tool {tool} has no description"));
+            for field in *fields {
+                assert!(
+                    description.contains(field),
+                    "{tool} description must document output field `{field}`: {description}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn shutdown_uncertainty_maps_to_runtime_exit() {

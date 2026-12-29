@@ -531,6 +531,126 @@ pub fn tool_sort_by(
     canonical_sort_key("SortBy", "sort_by", keys, requested, default)
 }
 
+/// The projected field names each tool's output records carry, in the order
+/// the fixed scripts emit them. Single source of truth for output-format
+/// documentation: the tool descriptions in `server.rs` name these fields so
+/// clients can prepare filters before calling, and the documentation-contract
+/// test enforces that the descriptions stay in sync with this table.
+pub const PROJECTED_FIELDS: &[(&str, &[&str])] = &[
+    (
+        "get_target_info",
+        &[
+            "observed_hostname",
+            "dns_hostname",
+            "os_caption",
+            "os_version",
+            "os_build",
+            "architecture",
+            "powershell_version",
+            "powershell_edition",
+        ],
+    ),
+    (
+        "get_system_info",
+        &[
+            "hostname",
+            "os_caption",
+            "os_version",
+            "os_build",
+            "architecture",
+            "last_boot_utc",
+            "total_memory_bytes",
+            "free_memory_bytes",
+            "powershell_version",
+        ],
+    ),
+    (
+        "list_event_logs",
+        &["log_name", "record_count", "is_enabled", "last_write_utc"],
+    ),
+    (
+        "query_event_logs",
+        &["time_utc", "id", "provider", "level", "machine", "message"],
+    ),
+    ("list_services", &["name", "display_name", "status"]),
+    (
+        "list_processes",
+        &["process_id", "name", "cpu_seconds", "working_set_bytes"],
+    ),
+    (
+        "get_disk_usage",
+        &[
+            "drive_letter",
+            "filesystem",
+            "label",
+            "health",
+            "size_bytes",
+            "free_bytes",
+        ],
+    ),
+    (
+        "get_network_adapters",
+        &[
+            "name",
+            "interface_index",
+            "interface_description",
+            "status",
+            "link_speed_bits_per_second",
+            "mac_address",
+        ],
+    ),
+    (
+        "get_network_connections",
+        &[
+            "local_address",
+            "local_port",
+            "remote_address",
+            "remote_port",
+            "state",
+            "owning_pid",
+        ],
+    ),
+    (
+        "get_installed_updates",
+        &[
+            "hotfix_id",
+            "description",
+            "installed_on_utc",
+            "installed_by",
+        ],
+    ),
+    (
+        "get_scheduled_tasks",
+        &["task_path", "task_name", "state", "principal"],
+    ),
+    (
+        "get_driver_info",
+        &[
+            "device_name",
+            "manufacturer",
+            "driver_version",
+            "driver_date_utc",
+            "is_signed",
+            "driver_provider",
+        ],
+    ),
+    (
+        "get_firewall_rules",
+        &[
+            "name",
+            "display_name",
+            "enabled",
+            "direction",
+            "action",
+            "profile",
+        ],
+    ),
+    (
+        "get_performance_counters",
+        &["path", "cooked_value", "status", "timestamp_utc"],
+    ),
+];
+
 /// Valid service status values (System.ServiceProcess.ServiceControllerStatus).
 pub const SERVICE_STATUSES: [&str; 7] = [
     "Running",
